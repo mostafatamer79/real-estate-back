@@ -6,7 +6,7 @@ import type { JsonWebKey } from 'crypto';
 import { Repository } from 'typeorm';
 import { User } from '../../user/user-entity';
 import { NafathTransaction } from './nafath-transaction.entity';
-import { activateInvitedProvider } from '../../provider/provider-activation';
+import { markProviderIdentityVerified, PROVIDER_USER_SELECT } from '../../provider/provider-activation';
 
 interface NafathConfig {
   baseUrl: string;
@@ -185,7 +185,7 @@ export class NafathService {
         throw new UnauthorizedException('Nafath transaction expired. Start verification again.');
       }
       const users = manager.getRepository(User);
-      const user = await users.findOne({ where: { id: transaction.userId }, lock: { mode: 'pessimistic_write' } });
+      const user = await users.findOne({ select: PROVIDER_USER_SELECT, where: { id: transaction.userId }, lock: { mode: 'pessimistic_write' } });
       if (!user || !user.isActive) throw new UnauthorizedException('Account is unavailable');
       const result = await this.providerRequest('/api/v2/oidc/jwt', transaction.endUserIp || '', { state: callback.state });
       if (result.state !== callback.state || typeof result.token !== 'string') {
@@ -201,7 +201,7 @@ export class NafathService {
       user.nationalId = nationalId;
       user.isVerified = true;
       user.nafathVerifiedAt = new Date();
-      user.providerProfile = activateInvitedProvider(user.providerProfile, true);
+      user.providerProfile = markProviderIdentityVerified(user.providerProfile);
       try {
         await users.save(user);
       } catch (error) {

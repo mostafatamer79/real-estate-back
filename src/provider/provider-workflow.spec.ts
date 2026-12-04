@@ -6,9 +6,10 @@ import {
 } from "../service/service-request.entity";
 
 describe("provider application, approval and offer workflow", () => {
-  it("activates a verified invited applicant immediately and keeps offers under its provider ID", async () => {
+  it("keeps invited application pending until admin review and snapshots offer under provider ID", async () => {
     const user = {
       id: "provider",
+      email: "provider@example.com",
       role: Role.VIEWER,
       isActive: true,
       nafathVerifiedAt: new Date(),
@@ -16,8 +17,8 @@ describe("provider application, approval and offer workflow", () => {
     } as unknown as User;
     const request = {
       id: "request",
-      category: "marketing",
-      serviceType: "تصوير",
+      category: "postPurchase",
+      serviceType: "الغاز",
       city: "الرياض",
       userId: "customer",
       status: ServiceStatus.PENDING,
@@ -32,7 +33,8 @@ describe("provider application, approval and offer workflow", () => {
       update: jest.fn(async (_entity, _id, patch) =>
         Object.assign(user, patch),
       ),
-      findOne: async (entity) => entity === User ? user : request,
+      findOne: async (entity) => (entity === User ? user : request),
+      find: async () => [],
       save: jest.fn(async (_entity, value) => value),
     };
     const db = { transaction: async (fn) => fn(manager) };
@@ -42,24 +44,37 @@ describe("provider application, approval and offer workflow", () => {
       {} as never,
       db as never,
       { findOne: async () => null } as never,
-      { validate: () => ({ id: "invite", issuer: "admin" }) } as never,
+      {
+        claimForApplication: async () => ({
+          id: "invite",
+          invitedBy: "admin",
+          destination: "services",
+        }),
+      } as never,
     );
     const application = await service.apply(user.id, {
       kind: "general",
+      destination: "services",
       city: "الرياض",
-      requestedCategories: ["marketing"],
+      requestedCategories: ["postPurchase"],
+      requestedServices: [{ category: "postPurchase", service: "الغاز" }],
       deliveryModes: ["online"],
+      invitationToken: "invite-token",
     });
     expect(application).toMatchObject({
-      status: "approved",
-      categories: ["marketing"],
-      requestedCategories: ["marketing"],
+      status: "pending",
+      categories: [],
+      services: [],
+      requestedCategories: ["postPurchase"],
+      requestedServices: [{ category: "postPurchase", service: "الغاز" }],
+      activationState: "pending_review",
     });
     await service.review(
       user.id,
       {
         status: "approved",
-        categories: ["marketing"],
+        destination: "services",
+        services: [{ category: "postPurchase", service: "الغاز" }],
         agreementType: "percentage",
         agreementValue: 10,
         minOffer: 50,
@@ -71,12 +86,14 @@ describe("provider application, approval and offer workflow", () => {
     const result = await service.offer("request", user.id, {
       amount: 100,
       deliveryMode: "online",
-      note: "عرض",
+      note: "تنفيذ خدمة الغاز مع الفحص الكامل",
     });
     expect(result).toMatchObject({
       providerId: user.id,
       amount: 100,
+      commissionPercent: 10,
       commission: 10,
+      netEarnings: 90,
     });
     expect(request.metadata).toMatchObject({
       providerOffers: { provider: { amount: 100, deliveryMode: "online" } },
@@ -85,6 +102,7 @@ describe("provider application, approval and offer workflow", () => {
       service.offer("request", user.id, {
         amount: 100,
         deliveryMode: "online",
+        note: "محاولة تقديم عرض مكرر على نفس الطلب",
       }),
     ).rejects.toThrow("already exists");
     expect(manager.save).toHaveBeenCalledWith(

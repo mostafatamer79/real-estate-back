@@ -5,6 +5,8 @@ export interface ProviderSelection {
   deliveryMode: DeliveryMode;
   amount: number;
   platformFee: number;
+  commissionPercent?: number;
+  netEarnings?: number;
   acceptedAt: string;
   invoiceId: string;
   chargedAmount: number;
@@ -43,6 +45,15 @@ export function providerMetadata(value: unknown): ProviderRequestMetadata {
       providerId: offer.providerId,
       amount: offer.amount,
       commission: offer.commission,
+      ...(money(offer.commissionPercent)
+        ? { commissionPercent: offer.commissionPercent }
+        : {}),
+      ...(money(offer.netEarnings)
+        ? { netEarnings: offer.netEarnings }
+        : {
+            netEarnings:
+              Math.round((offer.amount - offer.commission) * 100) / 100,
+          }),
       deliveryMode: offer.deliveryMode,
       createdAt: offer.createdAt,
       note: typeof offer.note === "string" ? offer.note : "",
@@ -66,6 +77,12 @@ export function providerMetadata(value: unknown): ProviderRequestMetadata {
       invoiceId: selection.invoiceId,
       amount: selection.amount,
       platformFee: selection.platformFee,
+      ...(money(selection.commissionPercent)
+        ? { commissionPercent: selection.commissionPercent }
+        : {}),
+      ...(money(selection.netEarnings)
+        ? { netEarnings: selection.netEarnings }
+        : {}),
       chargedAmount: selection.chargedAmount,
       acceptedAt: selection.acceptedAt,
       deliveryMode: selection.deliveryMode,

@@ -1,6 +1,20 @@
 import { metadataRecord } from "./provider-metadata";
-import { BadRequestException, ForbiddenException } from "@nestjs/common";
-import type { ProviderProfile, DeliveryMode } from "./provider-profile";
+import {
+  isDepartmentOnlyRequest,
+  isLegalRequest,
+  isMarketingRequest,
+  normalizeCategoryAlias,
+  providerRequestCategory,
+} from "./provider-category";
+import {
+  BadRequestException,
+  ForbiddenException,
+} from "@nestjs/common";
+import type {
+  ProviderProfile,
+  DeliveryMode,
+  ServiceGrant,
+} from "./provider-profile";
 
 export function validMoney(value: unknown): value is number {
   return (
@@ -11,6 +25,41 @@ export function validMoney(value: unknown): value is number {
     Math.abs(value * 100 - Math.round(value * 100)) < 0.00001
   );
 }
+
+export function validCategorySlug(value: unknown): value is string {
+  return (
+    typeof value === "string" && /^[a-zA-Z][a-zA-Z0-9_-]{0,79}$/.test(value)
+  );
+}
+
+export function normalizeServiceGrants(input: unknown): ServiceGrant[] {
+  if (!Array.isArray(input)) {
+    throw new BadRequestException("Invalid service grants");
+  }
+  if (input.length > 100) {
+    throw new BadRequestException("Too many service grants");
+  }
+  const unique = new Map<string, ServiceGrant>();
+  for (const raw of input) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new BadRequestException("Invalid service grant entry");
+    }
+    const row = raw as Record<string, unknown>;
+    const category =
+      typeof row.category === "string"
+        ? normalizeCategoryAlias(row.category)
+        : "";
+    const service = typeof row.service === "string" ? row.service.trim() : "";
+    if (!validCategorySlug(category) || !service || service.length > 120) {
+      throw new BadRequestException(
+        "Each service grant requires a valid category and canonical service",
+      );
+    }
+    unique.set(`${category}::${service}`, { category, service });
+  }
+  return [...unique.values()];
+}
+
 export function validLicenseDate(value: unknown): value is string {
   if (
     typeof value !== "string" ||
@@ -72,32 +121,55 @@ export function validateProviderReview(profile: Partial<ProviderProfile>) {
     throw new BadRequestException(
       "The provided license has expired; renew it before approval or new offers",
     );
-  if (
-    !Array.isArray(profile.categories) ||
-    !profile.categories.length ||
-    profile.categories.length > 30 ||
-    profile.categories.some(
-      (c) => typeof c !== "string" || !/^[a-zA-Z][a-zA-Z0-9_-]{0,79}$/.test(c),
-    )
-  )
+  const isDepartmentProvider =
+    profile.destination === "marketing" || profile.destination === "legal";
+  const hasCategories =
+    Array.isArray(profile.categories) && profile.categories.length > 0;
+  const hasServices =
+    Array.isArray(profile.services) && profile.services.length > 0;
+  if (!isDepartmentProvider && !hasCategories && !hasServices) {
     throw new BadRequestException("Select the allowed service categories");
+  }
   if (
-    !["fixed", "percentage"].includes(profile.agreementType || "") ||
-    !validMoney(profile.agreementValue)
-  )
+    Array.isArray(profile.categories) &&
+    (profile.categories.length > 30 ||
+      profile.categories.some((c) => !validCategorySlug(c)))
+  ) {
+    throw new BadRequestException("Select the allowed service categories");
+  }
+  if (Array.isArray(profile.services)) {
+    normalizeServiceGrants(profile.services);
+  }
+  const agreementType = profile.agreementType || "percentage";
+  if (!["fixed", "percentage"].includes(agreementType)) {
     throw new BadRequestException("Invalid provider agreement");
-  if (profile.agreementType === "percentage" && profile.agreementValue > 100)
-    throw new BadRequestException("Percentage must be between 0 and 100");
+  }
+  if (agreementType === "fixed") {
+    if (!validMoney(profile.agreementValue)) {
+      throw new BadRequestException("Invalid provider agreement");
+    }
+  } else if (profile.agreementValue !== undefined && profile.agreementValue !== null) {
+    if (!validMoney(profile.agreementValue)) {
+      throw new BadRequestException("Invalid provider agreement");
+    }
+    if (profile.agreementValue > 100) {
+      throw new BadRequestException("Percentage must be between 0 and 100");
+    }
+  }
+  const minOffer = profile.minOffer ?? 0;
+  const maxOffer = profile.maxOffer ?? 9999999999;
   if (
-    !validMoney(profile.minOffer) ||
-    !validMoney(profile.maxOffer) ||
-    Number(profile.maxOffer) <= 0 ||
-    Number(profile.minOffer) > Number(profile.maxOffer)
+    !validMoney(minOffer) ||
+    !validMoney(maxOffer) ||
+    Number(maxOffer) <= 0 ||
+    Number(minOffer) > Number(maxOffer)
   )
     throw new BadRequestException("Invalid offer limits");
 }
+
 export const cityKey = (city: string) =>
   city.trim().replace(/[أإآ]/g, "ا").replace(/\s+/g, " ").toLowerCase();
+
 export function providerDeliveryModes(
   profile: ProviderProfile,
   request: { city: string; metadata?: unknown },
@@ -113,9 +185,76 @@ export function providerDeliveryModes(
           cityKey(profile.city) === cityKey(request.city))),
   );
 }
+
+export function hasServiceGrant(
+  profile: ProviderProfile,
+  request: {
+    category?: string | null;
+    serviceType?: string;
+    metadata?: unknown;
+    targetDepartment?: string | null;
+  },
+): boolean {
+  const requestCategory = providerRequestCategory({
+    category: request.category ?? null,
+    serviceType: request.serviceType ?? "",
+    metadata: request.metadata,
+    targetDepartment: request.targetDepartment,
+  });
+  const serviceType = (request.serviceType || "").trim();
+
+  if (profile.destination === "services" && isDepartmentOnlyRequest(request)) {
+    return false;
+  }
+  if (profile.destination === "marketing" && !isMarketingRequest(request)) {
+    return false;
+  }
+  if (profile.destination === "legal" && !isLegalRequest(request)) {
+    return false;
+  }
+  if (
+    profile.kind === "notary" &&
+    requestCategory !== "legal_documentation"
+  ) {
+    return false;
+  }
+
+  if (Array.isArray(profile.services) && profile.services.length > 0) {
+    return profile.services.some((grant) => {
+      const grantCategory = normalizeCategoryAlias(grant.category);
+      const matchesCategory =
+        grantCategory === requestCategory ||
+        requestCategory.startsWith(`${grantCategory}_`) ||
+        grantCategory === normalizeCategoryAlias(request.category);
+      return matchesCategory && grant.service.trim() === serviceType;
+    });
+  }
+
+  if (
+    profile.onboardingVersion === 2 &&
+    (profile.destination === "marketing" || profile.destination === "legal")
+  ) {
+    return true;
+  }
+
+  if (profile.onboardingVersion === 2 && profile.destination === "services") {
+    return false;
+  }
+
+  return profile.categories.some(
+    (c) => c === requestCategory || requestCategory.startsWith(`${c}_`),
+  );
+}
+
 export function assertProviderCanOffer(
   profile: ProviderProfile | null | undefined,
-  request: { category?: string | null; city: string; metadata?: unknown },
+  request: {
+    category?: string | null;
+    serviceType?: string;
+    city: string;
+    metadata?: unknown;
+    targetDepartment?: string | null;
+  },
   amount: number,
   mode: DeliveryMode,
   onlineAllCities = false,
@@ -123,20 +262,29 @@ export function assertProviderCanOffer(
   if (profile?.status !== "approved")
     throw new ForbiddenException("Provider approval is required");
   validateProviderReview(profile);
-  const category = request.category || "other";
-  if (
-    !profile.categories.some(
-      (c) => c === category || category.startsWith(`${c}_`),
-    )
-  )
+  const category = providerRequestCategory({
+    category: request.category ?? null,
+    serviceType: request.serviceType ?? "",
+    metadata: request.metadata,
+    targetDepartment: request.targetDepartment,
+  });
+  if (profile.kind === "notary" && category !== "legal_documentation") {
+    throw new ForbiddenException(
+      "Notaries may offer documentation services only",
+    );
+  }
+  if (!hasServiceGrant(profile, { ...request, category })) {
     throw new ForbiddenException("This service category is not permitted");
+  }
   if (!profile.deliveryModes.includes(mode))
     throw new BadRequestException("This delivery mode is not available");
+  const minOffer = profile.minOffer ?? 0;
+  const maxOffer = profile.maxOffer ?? 9999999999;
   if (
     !validMoney(amount) ||
     amount <= 0 ||
-    amount < Number(profile.minOffer) ||
-    amount > Number(profile.maxOffer)
+    amount < Number(minOffer) ||
+    amount > Number(maxOffer)
   )
     throw new BadRequestException(
       "Offer amount is outside the approved limits",
@@ -151,6 +299,7 @@ export function assertProviderCanOffer(
   if (!providerDeliveryModes(profile, request, onlineAllCities).includes(mode))
     throw new ForbiddenException("This request is outside the notary city");
 }
+
 export function contactIsUnlocked(
   request: {
     id: string;
@@ -183,6 +332,7 @@ export function contactIsUnlocked(
         .chargedAmount
   );
 }
+
 export function cleanProviderMetadata(
   input: unknown,
   stored?: Record<string, unknown> | null,

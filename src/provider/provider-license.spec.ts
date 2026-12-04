@@ -1,3 +1,4 @@
+import { User } from "../user/user-entity";
 import { ProviderService } from "./provider.service";
 import {
   assertProviderCanOffer,
@@ -8,9 +9,12 @@ import type { ProviderApplicationDto } from "./provider.dto";
 const approved: ProviderProfile = {
   status: "approved",
   kind: "general",
+  destination: "services",
   city: "الرياض",
-  requestedCategories: ["marketing"],
-  categories: ["marketing"],
+  requestedCategories: ["postPurchase"],
+  requestedServices: [{ category: "postPurchase", service: "الغاز" }],
+  categories: ["postPurchase"],
+  services: [{ category: "postPurchase", service: "الغاز" }],
   deliveryModes: ["online"],
   agreementType: "percentage",
   agreementValue: 10,
@@ -20,13 +24,16 @@ const approved: ProviderProfile = {
 };
 const application: ProviderApplicationDto = {
   kind: "general",
+  destination: "services",
   city: "الرياض",
-  requestedCategories: ["marketing"],
+  requestedCategories: ["postPurchase"],
+  requestedServices: [{ category: "postPurchase", service: "الغاز" }],
   deliveryModes: ["online"],
 };
 const review = {
   status: "approved" as const,
-  categories: ["marketing"],
+  destination: "services" as const,
+  services: [{ category: "postPurchase", service: "الغاز" }],
   agreementType: "percentage" as const,
   agreementValue: 10,
   minOffer: 1,
@@ -40,8 +47,10 @@ function setup(profile: unknown = null) {
     providerProfile: profile,
   };
   const update = jest.fn(async (_id, patch) => Object.assign(user, patch));
+  const txUpdate = jest.fn(async (_entity, _id, patch) => Object.assign(user, patch));
+  const txSave = jest.fn();
   const transaction = jest.fn(async (fn) =>
-    fn({ findOne: async () => user, update: jest.fn(async (_entity, _id, patch) => Object.assign(user, patch)), save: jest.fn() }),
+    fn({ findOne: async () => user, find: async () => [], update: txUpdate, save: txSave }),
   );
   const service = new ProviderService(
     { findOne: async () => user, update } as never,
@@ -51,7 +60,7 @@ function setup(profile: unknown = null) {
     { findOne: async () => null } as never,
     { validate: () => ({ id: "invite", issuer: "admin" }) } as never,
   );
-  return { service, user, update, transaction };
+  return { service, user, update, transaction, txUpdate, txSave };
 }
 describe("provider license dates", () => {
   beforeEach(() => {
@@ -125,7 +134,7 @@ describe("provider license dates", () => {
       expect(() =>
         assertProviderCanOffer(
           { ...approved, ...dates },
-          { city: "الرياض", category: "marketing" },
+          { city: "الرياض", category: "postPurchase", serviceType: "الغاز" },
           100,
           "online",
         ),
@@ -133,7 +142,7 @@ describe("provider license dates", () => {
     }
   });
   it("blocks expired approval before writes and still allows rejection", async () => {
-    const { service, transaction } = setup({
+    const { service, txUpdate, txSave } = setup({
       ...approved,
       status: "pending",
       licenseExpiryDate: "2026-11-11",
@@ -141,7 +150,8 @@ describe("provider license dates", () => {
     await expect(service.review("provider", review, "admin")).rejects.toThrow(
       "expired",
     );
-    expect(transaction).not.toHaveBeenCalled();
+    expect(txUpdate).not.toHaveBeenCalled();
+    expect(txSave).not.toHaveBeenCalled();
     await expect(
       service.review(
         "provider",
@@ -158,7 +168,7 @@ describe("provider license dates", () => {
     const offer = () =>
       assertProviderCanOffer(
         profile,
-        { city: "الرياض", category: "marketing" },
+        { city: "الرياض", category: "postPurchase", serviceType: "الغاز" },
         100,
         "online",
       );
@@ -172,10 +182,11 @@ describe("provider license dates", () => {
       providerProfile: { ...approved, licenseExpiryDate: "2026-11-11" },
     };
     const manager = {
-      findOne: async () => ({
+      findOne: async (entity) => entity === User ? user : ({
         id: "request",
         userId: "customer",
-        category: "marketing",
+        category: "postPurchase",
+        serviceType: "الغاز",
         city: "الرياض",
         status: "pending",
         metadata: {},
@@ -193,6 +204,7 @@ describe("provider license dates", () => {
       service.offer("request", "provider", {
         amount: 100,
         deliveryMode: "online",
+        note: "Detailed offer work description",
       }),
     ).rejects.toThrow("expired");
     expect(manager.save).not.toHaveBeenCalled();
@@ -206,7 +218,7 @@ describe("provider license dates", () => {
     expect(() =>
       assertProviderCanOffer(
         profile,
-        { city: "الرياض", category: "marketing" },
+        { city: "الرياض", category: "postPurchase", serviceType: "الغاز" },
         100,
         "online",
       ),

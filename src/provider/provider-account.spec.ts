@@ -73,11 +73,13 @@ describe("historical provider answers", () => {
     );
     const result = await service.apply("p", {
       kind: "general",
+      destination: "services",
       city: "الرياض",
-      requestedCategories: ["marketing"],
+      requestedCategories: ["postPurchase"],
+      requestedServices: [{ category: "postPurchase", service: "الغاز" }],
       deliveryModes: ["online"],
     });
-    expect(result.registrationAnswers.old).toBe("محفوظ");
+    expect(result.registrationAnswers?.old).toBe("محفوظ");
     expect(result.registrationFields).toContainEqual({
       id: "old",
       label: "حقل سابق",
@@ -141,6 +143,7 @@ describe("provider registration scope and historical type compatibility", () => 
     await expect(
       setup(true).apply("p", {
         kind: "general",
+        destination: "legal",
         city: "الرياض",
         requestedCategories: ["legal"],
         deliveryModes: ["online"],
@@ -151,6 +154,7 @@ describe("provider registration scope and historical type compatibility", () => 
   it("retains an unchanged disabled type for an existing application only", async () => {
     const input = {
       kind: "general",
+      destination: "legal",
       city: "الرياض",
       requestedCategories: ["legal"],
       deliveryModes: ["online"],

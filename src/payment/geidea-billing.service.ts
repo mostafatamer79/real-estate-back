@@ -5,6 +5,10 @@ import { FinancialTransaction, PaymentMethod, TransactionStatus, TransactionType
 import { Subscription, SubscriptionStatus, PaymentMethod as SubscriptionPaymentMethod } from '../subscription/subscription.entity';
 import { SubscriptionService } from '../subscription/subscription.service';
 import { User } from '../user/user-entity';
+import {
+  PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE,
+  fulfillProviderActivationInvoice,
+} from '../provider/provider-activation-invoice';
 
 export const GEIDEA_TOPUP = 'GeideaWalletTopup';
 export const GEIDEA_SUBSCRIPTION = 'GeideaSubscription';
@@ -68,6 +72,9 @@ export class GeideaBillingService {
       if (Number(subscription.amount) !== Number(invoice.total)) throw new BadRequestException('Subscription amount does not match');
       if (subscription.status !== SubscriptionStatus.PENDING) throw new BadRequestException('Subscription is no longer payable');
       await this.subscriptions.activateVerifiedPayment(subscription.id, invoice.userId, orderId, SubscriptionPaymentMethod.CREDIT_CARD, manager);
+    }
+    if (invoice.referenceType === PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE) {
+      await fulfillProviderActivationInvoice(manager, invoice);
     }
     await this.recordPayment(invoice.id, invoice.userId, Number(invoice.total), orderId, manager);
   }

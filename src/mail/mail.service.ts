@@ -1,6 +1,13 @@
 import { MailerService } from '@nestjs-modules/mailer';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { User } from '../user/user-entity';
+import type { ProviderDestination } from '../provider/provider-profile';
+import {
+  getProviderActivationInvoiceTemplate,
+  getProviderActivationInvoiceText,
+  getProviderInvitationEmailTemplate,
+  getProviderInvitationText,
+} from './provider-invitation.template';
 
 @Injectable()
 export class MailService {
@@ -185,6 +192,56 @@ export class MailService {
       console.log(`Customer service reply sent to ${email}`);
     } catch (error) {
       console.error(`Error sending customer service reply to ${email}:`, error);
+    }
+  }
+
+  async sendProviderInvitationEmail(params: {
+    to: string;
+    inviteUrl: string;
+    destination: ProviderDestination;
+    expiresAt: Date;
+    locale?: 'ar' | 'en';
+  }): Promise<void> {
+    if (!params.to || !params.to.includes('@')) {
+      throw new BadRequestException('A valid recipient email address is required');
+    }
+    const content = {
+      inviteUrl: params.inviteUrl,
+      destination: params.destination,
+      expiresAt: params.expiresAt,
+      locale: params.locale ?? 'ar',
+    };
+    await this.mailerService.sendMail({
+      to: params.to,
+      subject: 'الوساطة الرقمية — دعوة إكمال ملف مزود الخدمة / Provider Profile Invitation',
+      html: getProviderInvitationEmailTemplate(content),
+      text: getProviderInvitationText(content),
+    });
+  }
+
+  async sendProviderActivationInvoiceEmail(params: {
+    to: string;
+    walletUrl: string;
+    amount: number;
+    description?: string;
+    locale?: 'ar' | 'en';
+  }): Promise<void> {
+    if (!params.to || !params.to.includes('@')) return;
+    try {
+      const content = {
+        walletUrl: params.walletUrl,
+        amount: params.amount,
+        description: params.description,
+        locale: params.locale ?? 'ar',
+      };
+      await this.mailerService.sendMail({
+        to: params.to,
+        subject: 'الوساطة الرقمية — فاتورة تفعيل مزود الخدمة / Provider Activation Invoice',
+        html: getProviderActivationInvoiceTemplate(content),
+        text: getProviderActivationInvoiceText(content),
+      });
+    } catch (error) {
+      console.error(`Error sending provider activation invoice email to ${params.to}:`, error);
     }
   }
 }

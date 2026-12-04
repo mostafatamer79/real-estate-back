@@ -14,6 +14,11 @@ import { CreateGeideaSessionDto, GEIDEA_GUID } from './geidea.dto';
 import { GeideaBillingService } from './geidea-billing.service';
 import { invoiceServiceRequest } from '../financial/invoice-service-request';
 import { preparePaidAdCampaign, publishPaidAd } from '../marketing/publish-paid-ad';
+import { User } from '../user/user-entity';
+import {
+  PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE,
+  prepareProviderActivationInvoice,
+} from '../provider/provider-activation-invoice';
 
 type PaymentUser = { id: string; email?: string };
 type GeideaOrder = {
@@ -137,6 +142,7 @@ export class GeideaService {
     if (invoiceId) {
       await invoiceServiceRequest(this.dataSource.manager, item as Invoice, false);
       await preparePaidAdCampaign(this.dataSource.manager, item as Invoice, false);
+      await prepareProviderActivationInvoice(this.dataSource.manager, item as Invoice, false);
     }
     const amount = this.amount(invoiceId ? (item as Invoice).total : (item as Booking).price);
     const { publicKey, password } = this.credentials();
@@ -176,6 +182,17 @@ export class GeideaService {
 
   private async settle(manager: EntityManager, order: GeideaOrder, user?: PaymentUser): Promise<{ paid: boolean; status?: 'pending' | 'failed' | 'cancelled' }> {
     const id = order.merchantReferenceId;
+    const initialInvoice = await manager.findOne(Invoice, { where: { id } });
+    if (
+      initialInvoice?.referenceType === PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE &&
+      initialInvoice.userId
+    ) {
+      // Consistent lock order across issuance, wallet, and gateway: User -> Invoice.
+      await manager.findOne(User, {
+        where: { id: initialInvoice.userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+    }
     const invoice = await manager.findOne(Invoice, { where: { id }, lock: { mode: 'pessimistic_write' } });
     const booking = invoice ? null : await manager.findOne(Booking, { where: { id }, lock: { mode: 'pessimistic_write' } });
     const item = invoice || booking;

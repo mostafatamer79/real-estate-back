@@ -1,59 +1,130 @@
-import { ProviderInvitationsService } from './provider-invitations.service';
-import { activateInvitedProvider } from './provider-activation';
+import {
+  computeActivationState,
+  markProviderIdentityVerified,
+} from './provider-activation';
 import { ProviderService } from './provider.service';
 import { ProviderController } from './provider.controller';
 import { ALLOW_UNVERIFIED_KEY } from '../common/decorators/allow-unverified.decorator';
 import type { ProviderProfile } from './provider-profile';
 
 const profile: ProviderProfile = {
-  invitationId: 'invite', invitedBy: 'admin', status: 'pending', kind: 'general',
-  city: 'الرياض', requestedCategories: ['marketing'], categories: [],
-  deliveryModes: ['online'], submittedAt: new Date().toISOString(),
+  onboardingVersion: 2,
+  applicationId: 'app-1',
+  destination: 'marketing',
+  invitationId: 'invite',
+  invitedBy: 'admin',
+  status: 'pending',
+  kind: 'general',
+  city: 'الرياض',
+  requestedCategories: [],
+  categories: [],
+  deliveryModes: ['online'],
+  submittedAt: new Date().toISOString(),
 };
-describe('invited provider activation', () => {
-  it('activates only invited pending providers after actual identity verification', () => {
-    expect(activateInvitedProvider(profile, false)?.status).toBe('pending');
-    expect(activateInvitedProvider({ ...profile, invitationId: undefined }, true)?.status).toBe('pending');
-    expect(activateInvitedProvider(profile, true)).toMatchObject({ status: 'approved', categories: ['marketing'] });
-    for (const status of ['suspended', 'rejected', 'approved'] as const) {
-      const stored = { ...profile, status };
-      expect(activateInvitedProvider(stored, true)).toBe(stored);
-    }
-    expect(activateInvitedProvider({ ...profile, archivedAt: '2026-01-01' }, true)?.status).toBe('pending');
-    expect(activateInvitedProvider({ ...profile, licenseExpiryDate: '2001-01-01' }, true)?.status).toBe('pending');
+
+describe('provider identity verification and readiness states', () => {
+  it('marks identityVerified without auto-approving pending applications', () => {
+    expect(markProviderIdentityVerified(null)).toBeNull();
+    expect(markProviderIdentityVerified(profile)).toMatchObject({
+      status: 'pending',
+      categories: [],
+      identityVerified: true,
+    });
   });
-  it('does not overwrite existing commercial terms', () => {
-    expect(activateInvitedProvider({ ...profile, agreementType: 'fixed', agreementValue: 20, minOffer: 50, maxOffer: 100 }, true))
-      .toMatchObject({ agreementType: 'fixed', agreementValue: 20, minOffer: 50, maxOffer: 100 });
+
+  it('requires review, real Nafath, active non-archived account, and paid fee for v2 while keeping legacy approved intact', () => {
+    expect(computeActivationState(profile, { isActive: true, nafathVerifiedAt: new Date() })).toBe('pending_review');
+    expect(
+      computeActivationState(
+        { ...profile, status: 'approved' },
+        { isActive: true, nafathVerifiedAt: null },
+      ),
+    ).toBe('identity_required');
+    expect(
+      computeActivationState(
+        { ...profile, status: 'approved', activationFee: 100 },
+        { isActive: true, nafathVerifiedAt: new Date() },
+        false,
+      ),
+    ).toBe('payment_required');
+    expect(
+      computeActivationState(
+        { ...profile, status: 'approved', activationFee: 100, activationPaidAt: new Date().toISOString() },
+        { isActive: true, nafathVerifiedAt: new Date() },
+        true,
+      ),
+    ).toBe('active');
+    expect(
+      computeActivationState(
+        { ...profile, status: 'approved', archivedAt: '2026-01-01' },
+        { isActive: true, nafathVerifiedAt: new Date() },
+      ),
+    ).toBe('suspended');
+    expect(
+      computeActivationState(
+        { ...profile, status: 'rejected' },
+        { isActive: true, nafathVerifiedAt: new Date() },
+      ),
+    ).toBe('rejected');
+
+    // Legacy approved provider without onboardingVersion=2 remains active.
+    expect(
+      computeActivationState(
+        { ...profile, onboardingVersion: undefined, status: 'approved', categories: ['postPurchase'] },
+        { isActive: true, nafathVerifiedAt: null },
+      ),
+    ).toBe('active');
   });
+
   it('allows registration before verification but still gates provider business writes', () => {
     expect(Reflect.getMetadata(ALLOW_UNVERIFIED_KEY, ProviderController.prototype.apply)).toBe(true);
     expect(Reflect.getMetadata(ALLOW_UNVERIFIED_KEY, ProviderController.prototype.offer)).toBeUndefined();
   });
-  it('rejects missing invitations and records identity-pending registration', async () => {
-    const account = { id: 'p', isActive: true, providerProfile: null, nafathVerifiedAt: null };
-    const invitations = new ProviderInvitationsService({ get: () => 'test-signing-key' } as never);
-    const service = new ProviderService({ findOne: async () => account, update: async (_id, patch) => Object.assign(account, patch) } as never,
-      {} as never, {} as never, { transaction: async fn => fn({ findOne: async () => account, update: async (_entity, _id, patch) => Object.assign(account, patch) }) } as never, { findOne: async () => null } as never, invitations);
-    const input = { kind: 'general' as const, city: 'الرياض', requestedCategories: ['marketing'], deliveryModes: ['online' as const] };
-    await expect(service.apply('p', input)).rejects.toThrow('invitation');
-    const invite = invitations.create('admin');
-    expect(await service.apply('p', { ...input, invitationToken: invite.token })).toMatchObject({ status: 'pending', categories: [], invitedBy: 'admin' });
-    expect(account.nafathVerifiedAt).toBeNull();
-  });
-});
 
-describe('signed provider invitations', () => {
-  const service = new ProviderInvitationsService({ get: () => 'test-signing-key' } as never);
-  it('rejects modified signatures, expired tokens, and tokens from a different secret', () => {
-    const invite = service.create('admin');
-    expect(service.validate(invite.token)).toMatchObject({ issuer: 'admin', expiresAt: invite.expiresAt });
-    expect(() => service.validate(invite.token + 'x')).toThrow('invitation');
-    expect(() => service.validate(undefined)).toThrow('invitation');
-    const other = new ProviderInvitationsService({ get: () => 'other-key' } as never);
-    expect(() => other.validate(invite.token)).toThrow('invitation');
-    jest.useFakeTimers();
-    try { jest.setSystemTime(Date.parse(invite.expiresAt) + 1); expect(() => service.validate(invite.token)).toThrow('expired'); }
-    finally { jest.useRealTimers(); }
+  it('allows public and invited applications and keeps both pending admin review even when Nafath is verified', async () => {
+    const account: any = { id: 'p', email: 'p@example.com', isActive: true, providerProfile: null, nafathVerifiedAt: new Date() };
+    const invitations = {
+      claimForApplication: jest.fn(async () => ({
+        id: 'invite-1',
+        invitedBy: 'admin',
+        destination: 'marketing',
+      })),
+    };
+    const service = new ProviderService(
+      { findOne: async () => account, update: async (_id, patch) => Object.assign(account, patch) } as never,
+      {} as never,
+      {} as never,
+      { transaction: async (fn) => fn({ findOne: async () => account, update: async (_entity, _id, patch) => Object.assign(account, patch) }) } as never,
+      { findOne: async () => null } as never,
+      invitations as never,
+    );
+    const publicApp = await service.apply('p', {
+      kind: 'general',
+      destination: 'marketing',
+      city: 'الرياض',
+      requestedCategories: [],
+      requestedServices: [],
+      deliveryModes: ['online'],
+    });
+    expect(publicApp).toMatchObject({ status: 'pending', source: 'public', categories: [], onboardingVersion: 2 });
+
+    account.providerProfile = null;
+    const invitedApp = await service.apply('p', {
+      kind: 'general',
+      destination: 'marketing',
+      city: 'الرياض',
+      requestedCategories: [],
+      requestedServices: [],
+      deliveryModes: ['online'],
+      invitationToken: 'signed-token',
+    });
+    expect(invitedApp).toMatchObject({
+      status: 'pending',
+      source: 'invitation',
+      categories: [],
+      invitedBy: 'admin',
+      invitationId: 'invite-1',
+      identityVerified: true,
+    });
   });
 });

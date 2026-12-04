@@ -1,3 +1,4 @@
+import { PROVIDER_USER_SELECT } from "../provider/provider-activation";
 import {
   ForbiddenException,
   Injectable,
@@ -44,6 +45,11 @@ import {
   preparePaidAdCampaign,
   publishPaidAd,
 } from "../marketing/publish-paid-ad";
+import {
+  PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE,
+  fulfillProviderActivationInvoice,
+  prepareProviderActivationInvoice,
+} from "../provider/provider-activation-invoice";
 
 const execFileAsync = promisify(execFile);
 
@@ -1886,6 +1892,7 @@ export class FinancialService {
     }
     return this.transactionRepository.manager.transaction(async (manager) => {
       const owner = await manager.findOne(User, {
+        select: PROVIDER_USER_SELECT,
         where: { id: userId },
         lock: { mode: "pessimistic_write" },
       });
@@ -2180,6 +2187,11 @@ export class FinancialService {
         "EmailMarketing invoices must be issued through marketing approval",
       );
     }
+    if (dto.referenceType === PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE) {
+      throw new BadRequestException(
+        "ProviderActivation invoices must be issued through provider review",
+      );
+    }
     const serviceFee = 0;
     const tax = dto.amount * 0.15;
     const total = dto.amount + serviceFee + tax;
@@ -2279,6 +2291,14 @@ export class FinancialService {
         "EmailMarketing invoices can only be paid through wallet or payment gateway",
       );
     }
+    if (
+      invoice.referenceType === PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE &&
+      status === InvoiceStatus.PAID
+    ) {
+      throw new BadRequestException(
+        "ProviderActivation invoices can only be paid through wallet or payment gateway",
+      );
+    }
     invoice.status = status;
     return this.invoiceRepository.save(invoice);
   }
@@ -2304,6 +2324,11 @@ export class FinancialService {
     }
 
     if (typeof dto.amount === "number" && dto.amount >= 0) {
+      if (invoice.referenceType === PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE) {
+        throw new BadRequestException(
+          "ProviderActivation invoice amount must be updated through provider review",
+        );
+      }
       invoice.amount = dto.amount;
       invoice.tax = dto.amount * 0.15;
       invoice.total =
@@ -2326,6 +2351,14 @@ export class FinancialService {
           "EmailMarketing invoices can only be paid through wallet or payment gateway",
         );
       }
+      if (
+        invoice.referenceType === PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE &&
+        dto.status === (InvoiceStatus.PAID as string)
+      ) {
+        throw new BadRequestException(
+          "ProviderActivation invoices can only be paid through wallet or payment gateway",
+        );
+      }
       invoice.status = dto.status as InvoiceStatus;
     }
 
@@ -2345,6 +2378,14 @@ export class FinancialService {
         throw new ForbiddenException(
           "You do not have permission to delete this invoice",
         );
+    }
+    if (
+      invoice.referenceType === PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE &&
+      invoice.status === InvoiceStatus.PAID
+    ) {
+      throw new BadRequestException(
+        "Paid ProviderActivation invoices cannot be deleted",
+      );
     }
     await this.invoiceRepository.remove(invoice);
   }
@@ -2375,6 +2416,7 @@ export class FinancialService {
     }
     return this.invoiceRepository.manager.transaction(async (manager) => {
       const owner = await manager.findOne(User, {
+        select: PROVIDER_USER_SELECT,
         where: { id: userId },
         lock: { mode: "pessimistic_write" },
       });
@@ -2419,6 +2461,12 @@ export class FinancialService {
         throw new BadRequestException("Invalid invoice amount");
       const request = await invoiceServiceRequest(manager, invoice);
       const adCampaign = await preparePaidAdCampaign(manager, invoice);
+      const activationOwner = await prepareProviderActivationInvoice(
+        manager,
+        invoice,
+        true,
+        owner,
+      );
       const entries = await manager.find(FinancialTransaction, {
         where: [{ fromUserId: userId }, { toUserId: userId }],
       });
@@ -2442,6 +2490,9 @@ export class FinancialService {
       }
       if (adCampaign) {
         await publishPaidAd(manager, invoice, adCampaign);
+      }
+      if (activationOwner) {
+        await fulfillProviderActivationInvoice(manager, invoice, activationOwner);
       }
       invoice.status = InvoiceStatus.PAID;
       return manager.save(Invoice, invoice);

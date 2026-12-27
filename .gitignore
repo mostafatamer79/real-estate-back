@@ -58,3 +58,8 @@ config.bat
 
 graphify-out/
 .codex/
+
+# Local runtime and credential files
+.env
+.env.*
+!.env.example

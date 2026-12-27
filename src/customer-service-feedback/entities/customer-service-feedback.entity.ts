@@ -65,6 +65,18 @@ export class CustomerServiceFeedback {
   @Column({ type: 'timestamp', nullable: true })
   userRepliedAt?: Date | null;
 
+  @Column({ type: 'bigint', unique: true })
+  registrationNumber: string;
+
+  @Column({ type: 'bigint', unique: true, nullable: true })
+  complaintNumber?: string | null;
+
+  @Column({ type: 'bigint', unique: true, nullable: true })
+  closureNumber?: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  closedAt?: Date | null;
+
   @CreateDateColumn()
   createdAt: Date;
 

@@ -418,6 +418,15 @@ export class ProviderService {
       ]),
     ];
 
+    if (
+      (account.providerProfile?.destination && account.providerProfile.destination !== destination) ||
+      (input.kind === "notary" && destination !== "legal") ||
+      (destination === "legal" && requestedCategories.some(c => !isLegalCategory(c))) ||
+      (destination === "marketing" && requestedCategories.some(c => !isMarketingCategory(c)))
+    ) {
+      throw new BadRequestException("Provider details do not match the application destination");
+    }
+
     if (destination === "services") {
       if (!requestedCategories.length || !requestedServices.length) {
         throw new BadRequestException(
@@ -459,6 +468,9 @@ export class ProviderService {
           : input.licenseExpiryDate,
     };
     validateProviderLicenseDates(licenseDates);
+    // Department applications do not use the general service picker.
+    // Match questions against the destination without granting any services.
+    const fieldCategories = destination === "services" ? requestedCategories : [destination];
     const unchangedSpecialization =
       input.specializationId &&
       input.specializationId === account.providerProfile?.specializationId &&
@@ -485,7 +497,7 @@ export class ProviderService {
     if (
       input.specializationId &&
       (!specialization ||
-        requestedCategories.some(
+        fieldCategories.some(
           (category) =>
             specialization.categories.length &&
             !specialization.categories.some(
@@ -504,7 +516,7 @@ export class ProviderService {
       (field) =>
         field.enabled &&
         (!field.categories.length ||
-          requestedCategories.some((category) =>
+          fieldCategories.some((category) =>
             field.categories.some(
               (root) =>
                 category === root ||
@@ -618,14 +630,18 @@ export class ProviderService {
         }
       }
 
-      const resolvedDestination =
-        claimedInvitation?.destination ?? prior?.destination ?? destination;
+      if (
+        (prior?.destination && prior.destination !== destination) ||
+        (claimedInvitation && claimedInvitation.destination !== destination)
+      ) {
+        throw new BadRequestException("Application destination changed; refresh before saving");
+      }
 
       const profile: ProviderProfile = {
         onboardingVersion: 2,
         applicationId: prior?.applicationId || randomUUID(),
         source: claimedInvitation ? "invitation" : prior?.source || "public",
-        destination: resolvedDestination,
+        destination,
         invitationId: claimedInvitation?.id ?? prior?.invitationId,
         invitedBy: claimedInvitation?.invitedBy ?? prior?.invitedBy,
         status: "pending",
@@ -1186,12 +1202,8 @@ export class ProviderService {
       }
       return requestedScope as ProviderDestination;
     }
-    if (profile.kind === "notary" || profile.destination === "legal") {
-      return "legal";
-    }
-    if (profile.destination === "marketing") {
-      return "marketing";
-    }
+    if (profile.destination) return profile.destination;
+    if (profile.kind === "notary") return "legal";
     return "services";
   }
 
@@ -1214,9 +1226,8 @@ export class ProviderService {
     if (scope === "legal") {
       const allowed =
         profile.destination === "legal" ||
-        profile.kind === "notary" ||
-        (!profile.destination &&
-          profile.categories.some((c) => isLegalCategory(c)));
+        (!profile.destination && (profile.kind === "notary" ||
+          profile.categories.some((c) => isLegalCategory(c))));
       if (!allowed) {
         throw new ForbiddenException(
           "Legal provider authorization is required",
@@ -1224,11 +1235,9 @@ export class ProviderService {
       }
       return;
     }
-    // General services scope: pure v2 department providers must use their department scope.
-    if (
-      profile.onboardingVersion === 2 &&
-      (profile.destination === "marketing" || profile.destination === "legal")
-    ) {
+    if (profile.destination === "marketing" || profile.destination === "legal" ||
+        (!profile.destination && (profile.kind === "notary" ||
+          !profile.categories.some(c => !isLegalCategory(c) && !isMarketingCategory(c))))) {
       throw new ForbiddenException(
         "Department providers must use their department opportunities scope",
       );

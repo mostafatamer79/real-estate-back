@@ -1,9 +1,13 @@
 // src/service-request/create-service-request.dto.ts
-import { IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, Min } from 'class-validator';
+import { Equals, IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, Min } from 'class-validator';
 import { TargetDepartment } from './service-request.entity';
 import { ServiceStatus } from './service-request.entity';
 
 export class CreateServiceRequestDto {
+  @IsOptional()
+  @Equals(true)
+  termsAccepted?: true;
+
   @IsString()
   @IsOptional()
   category: string;

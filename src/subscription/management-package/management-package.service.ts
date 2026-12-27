@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { EntityManager, Repository } from 'typeorm';
 import { ManagementPackage } from './management-package.entity';
 import { CreateManagementPackageDto, UpdateManagementPackageDto } from './dto/create-management-package.dto';
 
@@ -20,8 +20,16 @@ export class ManagementPackageService {
     return this.packageRepository.find({ order: { yearlyPrice: 'ASC' } });
   }
 
-  async findOne(id: string): Promise<ManagementPackage> {
-    const pkg = await this.packageRepository.findOne({ where: { id } });
+  async makeAllFree() {
+    const result = await this.packageRepository.createQueryBuilder()
+      .update(ManagementPackage).set({ isFree: true }).where('"isFree" = false').execute();
+    return { updated: result.affected ?? 0 };
+  }
+
+  async findOne(id: string, manager?: EntityManager): Promise<ManagementPackage> {
+    const pkg = manager
+      ? await manager.findOne(ManagementPackage, { where: { id }, lock: { mode: 'pessimistic_read' } })
+      : await this.packageRepository.findOne({ where: { id } });
     if (!pkg) {
       throw new NotFoundException(`Package with ID ${id} not found`);
     }

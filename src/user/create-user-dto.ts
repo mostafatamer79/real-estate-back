@@ -1,4 +1,4 @@
-import { IsArray, IsDate, IsEmail, IsEnum, IsNotEmpty, IsOptional, IsPhoneNumber, IsString, Length, MinLength } from "class-validator"
+import { IsArray, IsDate, IsEmail, IsEnum, IsIn, IsNotEmpty, IsOptional, IsString } from "class-validator"
 import { IsSaudiPhoneNumber } from "../validator/IsSaudiNumber"
 import { Transform } from "class-transformer"
 import { Role, FinancialAgreementType, VerifyStatus } from "./user-entity"
@@ -162,7 +162,7 @@ export class LicenseApplicationDto {
     licenseIssueDate?: Date;
 
     @IsOptional()
-    @IsString()
+    @IsIn(["individual", "office"])
     brokerType?: 'individual' | 'office';
 
     @IsOptional()

@@ -102,6 +102,13 @@ describe('Geidea checkout', () => {
     expect(requests).toHaveLength(0);
   });
 
+  it('does not start checkout through a stale subscription invoice with no payable subscription', async () => {
+    invoice.referenceType = 'GeideaSubscription';
+    invoice.referenceId = itemId;
+    await expect(service.createSession({ invoiceId: itemId }, user)).rejects.toThrow();
+    expect(requests).toHaveLength(0);
+  });
+
   it('rejects ambiguous or missing payment targets', async () => {
     await expect(service.createSession({ invoiceId: itemId, bookingId: itemId }, user)).rejects.toThrow('exactly one');
     await expect(service.createSession({}, user)).rejects.toThrow('exactly one');

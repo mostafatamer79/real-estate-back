@@ -1,3 +1,5 @@
+import { ValidationPipe } from "@nestjs/common";
+import { CreateServiceRequestDto } from "./create-service-request.dto";
 import { ServiceRequestService } from "./service-request.service";
 import { Role } from "../user/user-entity";
 import { InvoiceStatus } from "../financial/entities/invoice.entity";
@@ -74,4 +76,17 @@ describe("service submission references and department routing", () => {
         );
     },
   );
+});
+
+it("accepts the consent field from the public photography form", async () => {
+  const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+  const body = {
+    category: "marketing", serviceType: "تصوير فوتوغرافي للعقار", quantity: 1,
+    clientName: "عميل", phone: "0500000000", city: "الرياض", district: "النرجس",
+    termsAccepted: true, metadata: { propertyId: "PRP-1", appointmentDate: "2027-01-23", appointmentTime: "13:00" },
+  };
+  const metadata = {type: "body" as const, metatype: CreateServiceRequestDto};
+  await expect(pipe.transform(body, metadata)).resolves.toMatchObject(body);
+  await expect(pipe.transform({...body, termsAccepted: false}, metadata)).rejects.toThrow();
+  await expect(pipe.transform({...body, assignedAgentId: "unrelated"}, metadata)).rejects.toThrow();
 });

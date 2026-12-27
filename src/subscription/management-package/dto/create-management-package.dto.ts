@@ -4,6 +4,7 @@ import {
   IsOptional,
   IsArray,
   IsBoolean,
+  IsInt,
   Min,
   Max,
   IsIn,
@@ -67,6 +68,16 @@ export class CreateManagementPackageDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isFree?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(36500)
+  durationDays?: number | null;
 }
 
 export class UpdateManagementPackageDto {
@@ -130,4 +141,14 @@ export class UpdateManagementPackageDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isFree?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(36500)
+  durationDays?: number | null;
 }

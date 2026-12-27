@@ -2,10 +2,12 @@
 import {
   Controller, Get, Post, Body, Patch, Param, Delete,
   Query, ParseUUIDPipe, UseInterceptors, UploadedFiles, Request,
-  UseGuards, Ip
+  UseGuards, Ip, Res
 } from '@nestjs/common';
+import type { Response } from 'express';
+import { resolveOfferFile } from './offer-media';
 import { FilesInterceptor } from '@nestjs/platform-express';
-import { OffersService } from './offers.service';
+import { OffersService, type OfferActor } from './offers.service';
 import { CreateOfferDto, UpdateOfferDto } from './create-offer.dto';
 // remove imports
 import { JwtAuthGuard } from '../common/guards/jwt.guard';
@@ -48,15 +50,14 @@ export class OffersController {
   @SkipDepartmentsGuard()
   @SkipSubscriptionGuard()
   search(@Request() req, @Query('q') q: string) {
-    const user = req.user;
-    return this.offersService.search(q, user);
+    return this.offersService.search(q);
   }
 
   @Get('my-offers')
   @UseGuards(JwtAuthGuard)
-  findMyOffers(@Request() req) {
-    const user = getUserFromRequest(req);
-    return this.offersService.findByUser(user.userId);
+  findMyOffers(@Request() req: { user: OfferActor }) {
+    const user = req.user;
+    return this.offersService.findByUser(user.userId || user.id);
   }
 
   @Get('reports')
@@ -126,26 +127,25 @@ export class OffersController {
     return this.offersService.delete(id, user); // Hard delete
   }
 
-  // File uploads
+  @Get(':id/media/:name')
+  @Public()
+  @SkipDepartmentsGuard()
+  @SkipSubscriptionGuard()
+  async media(@Param('id', ParseUUIDPipe) id: string, @Param('name') name: string, @Request() req: { user?: OfferActor }, @Res() res: Response) {
+    const offer = await this.offersService.findOne(id, req.user);
+    res.sendFile(resolveOfferFile(offer, name), { headers: { 'Cache-Control': 'private, no-store' } });
+  }
+
   @Post(':id/upload/media')
-  @UseInterceptors(FilesInterceptor('files', 10)) // defaults to memory storage
-  async uploadMedia(@Param('id', ParseUUIDPipe) id: string, @UploadedFiles() files: Express.Multer.File[], @Request() req) {
-    const user = getUserFromRequest(req);
-    // WARNING: In a real Vercel deployment, you must upload 'files' (which are in memory) to S3/Cloudinary here.
-    // For now, we return a placeholder URL to prevent crashing.
-    console.warn('Files received in memory but not saved to disk (Vercel read-only filesystem). access file.buffer to upload to S3.');
-    const urls = files.map((f, index) => `https://placeholder.com/image-${index}.jpg`); 
-    return this.offersService.addMedia(id, urls, user);
+  @UseInterceptors(FilesInterceptor('files', 10, { limits: { fileSize: 10 * 1024 * 1024 } }))
+  async uploadMedia(@Param('id', ParseUUIDPipe) id: string, @UploadedFiles() files: Express.Multer.File[], @Request() req: { user: OfferActor }) {
+    return this.offersService.addMedia(id, files, 'mediaFiles', req.user);
   }
 
   @Post(':id/upload/3d-videos')
-  @UseInterceptors(FilesInterceptor('videos', 5)) // defaults to memory storage
-  async upload3DVideos(@Param('id', ParseUUIDPipe) id: string, @UploadedFiles() files: Express.Multer.File[], @Request() req) {
-    const user = getUserFromRequest(req);
-    // WARNING: Same as above. Upload 'files' to cloud storage.
-    console.warn('Videos received in memory. Upload to cloud storage required for persistence.');
-    const urls = files.map((f, index) => `https://placeholder.com/video-${index}.mp4`);
-    return this.offersService.addThreeDVideos(id, urls, user);
+  @UseInterceptors(FilesInterceptor('videos', 5, { limits: { fileSize: 25 * 1024 * 1024 } }))
+  async upload3DVideos(@Param('id', ParseUUIDPipe) id: string, @UploadedFiles() files: Express.Multer.File[], @Request() req: { user: OfferActor }) {
+    return this.offersService.addMedia(id, files, 'threeDVideos', req.user);
   }
 
   @Post(':id/purchase')

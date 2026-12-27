@@ -1,6 +1,9 @@
+import { AllowUnverified } from '../common/decorators/allow-unverified.decorator';
 import { Body, Controller, Delete, Get, Param, Patch, Post, Req } from '@nestjs/common';
 import type { Request } from 'express';
 import { Public } from '../common/decorators/public.decorator';
+import { SkipSubscriptionGuard } from '../common/decorators/skip-subscription.decorator';
+import { UpdateComplaintPolicyDto } from './dto/update-complaint-policy.dto';
 import { Roles } from '../common/decorators/roles.decorators';
 import { Role } from '../user/user-entity';
 import { CreateCustomerServiceFeedbackDto } from './dto/create-customer-service-feedback.dto';
@@ -12,6 +15,22 @@ export class CustomerServiceFeedbackController {
   constructor(private readonly service: CustomerServiceFeedbackService) {}
 
   @Public()
+  @SkipSubscriptionGuard()
+  @Get('complaint-policy')
+  async getComplaintPolicy() {
+    return { success: true, data: await this.service.getComplaintPolicy() };
+  }
+
+  @Roles([Role.ADMIN])
+  @Patch('complaint-policy')
+  async updateComplaintPolicy(@Body() dto: UpdateComplaintPolicyDto) {
+    return { success: true, data: await this.service.updateComplaintPolicy(dto) };
+  }
+
+  // The public support form must also work for signed-in users with account issues.
+  @Public()
+  @AllowUnverified()
+  @SkipSubscriptionGuard()
   @Post()
   async create(@Body() dto: CreateCustomerServiceFeedbackDto, @Req() req: Request) {
     const userId = (req as any)?.user?.id ?? null;

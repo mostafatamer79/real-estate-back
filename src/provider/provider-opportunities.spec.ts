@@ -72,6 +72,11 @@ describe('provider opportunity browsing', () => {
     ).rejects.toThrow(ForbiddenException);
   });
 
+  it.each(['legal', 'marketing'])('blocks general opportunities for %s specialists even without a version flag', async destination => {
+    const { service } = setup({ destination, categories: [destination] });
+    await expect(service.opportunities('provider', 1, { scope: 'services' })).rejects.toThrow(ForbiddenException);
+  });
+
   it('uses legal scope by default for legacy notaries and retains legal_documentation filter', async () => {
     const { service, query } = setup({
       kind: 'notary',

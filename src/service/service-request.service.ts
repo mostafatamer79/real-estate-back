@@ -1,4 +1,4 @@
-import { departmentAccess } from "./department-access";
+import { departmentAccess, isServiceCustomer } from "./department-access";
 import { cleanProviderMetadata } from "../provider/provider-policy";
 import {
   Injectable,
@@ -84,7 +84,6 @@ export class ServiceRequestService {
 
     if (
       user.role !== Role.ADMIN &&
-      user.role !== Role.AGENT &&
       !isDepartmentRelated &&
       serviceRequest.userId !== user.id
     ) {
@@ -93,15 +92,14 @@ export class ServiceRequestService {
       );
     }
 
-    // Only agents/admins or the target department worker can update status (if they have permission)
+    // Only admins or the target department worker can update status (if they have permission)
     if (updateDto.status || updateDto.assignedAgentId) {
       if (
-        user.role !== Role.AGENT &&
         user.role !== Role.ADMIN &&
         !isDepartmentRelated
       ) {
         throw new ForbiddenException(
-          "Only agents, admins, or assigned department workers can update request status",
+          "Only admins or assigned department workers can update request status",
         );
       }
     }
@@ -374,19 +372,6 @@ export class ServiceRequestService {
     };
     const deptSlug = targetToSlugMap[targetDept];
 
-    const hasDeptAccess = (u: User, dept: string) => {
-      if (!u) return false;
-      if (u.role === Role.ADMIN) return true;
-      const userDepartments = Array.isArray(u.departments) ? u.departments : [];
-      const departmentPermissions = u.departmentPermissions || {};
-      return (
-        userDepartments.includes(dept as any) ||
-        departmentPermissions[dept] === true ||
-        departmentPermissions[dept] === "manage" ||
-        departmentPermissions[dept] === "view"
-      );
-    };
-
     // Notify only staff who can access this department (not every manager/employee).
     // NOTE: Admins for manual approval are handled by notifyAdminsOfNewRequest().
     const staffRoles = [
@@ -398,7 +383,6 @@ export class ServiceRequestService {
       Role.LEGAL_ADMIN,
       Role.FINANCE,
       Role.FINANCE_ADMIN,
-      Role.AGENT,
     ];
 
     const allStaff = await this.userRepository.find({
@@ -407,7 +391,7 @@ export class ServiceRequestService {
       },
     });
 
-    const recipients = allStaff.filter((u) => hasDeptAccess(u, deptSlug));
+    const recipients = allStaff.filter((u) => departmentAccess(u, deptSlug));
 
     // Remove duplicates
     const uniqueRecipients = Array.from(
@@ -710,7 +694,6 @@ export class ServiceRequestService {
    */
   private static readonly FORM_VALIDATION_EXEMPT_ROLES: Role[] = [
     Role.ADMIN,
-    Role.AGENT,
     Role.MANGER,
     Role.EMPLOYEE,
     Role.MARKETING,
@@ -993,7 +976,7 @@ export class ServiceRequestService {
       const targetDept = slugToTargetMap[department];
       if (!targetDept) throw new BadRequestException("Unknown department");
       if (
-        ![Role.ADMIN, Role.AGENT, Role.USER, Role.VIEWER].includes(user.role) &&
+        user.role !== Role.ADMIN && !isServiceCustomer(user.role) &&
         !onlyMine
       ) {
         const allowed = Object.keys(slugToTargetMap).some(
@@ -1016,7 +999,7 @@ export class ServiceRequestService {
       queryBuilder.andWhere("service.category = :category", { category });
     }
 
-    if ((user.role === Role.ADMIN || user.role === Role.AGENT) && !onlyMine) {
+    if (user.role === Role.ADMIN && !onlyMine) {
       // General list (مركز الطلبات): legal and marketing requests only belong in their departments and must not go here.
       if (!department && !category && !includeDepartmentServices) {
         queryBuilder.andWhere(
@@ -1034,8 +1017,7 @@ export class ServiceRequestService {
         );
       }
     } else if (
-      user.role === Role.USER ||
-      user.role === Role.VIEWER ||
+      isServiceCustomer(user.role) ||
       onlyMine
     ) {
       queryBuilder.andWhere("service.userId = :userId", { userId: user.id });
@@ -1105,8 +1087,8 @@ export class ServiceRequestService {
       throw new NotFoundException("Service request not found");
     }
 
-    // Admins/Agents see everything
-    if (user.role === Role.ADMIN || user.role === Role.AGENT) {
+    // Admins see everything
+    if (user.role === Role.ADMIN) {
       return serviceRequest;
     }
 
@@ -1289,7 +1271,7 @@ export class ServiceRequestService {
       throw new BadRequestException("Unknown department");
     // Permission check (match controller/DepartmentsGuard semantics):
     // user must have the department in `departments` OR in `departmentPermissions` (true/manage/view).
-    if (user.role !== Role.ADMIN && user.role !== Role.AGENT) {
+    if (user.role !== Role.ADMIN) {
       const canAccess = departmentAccess(user, departmentSlug);
       if (!canAccess) {
         throw new ForbiddenException(
@@ -1469,7 +1451,7 @@ export class ServiceRequestService {
     const requiredDeptSlug = targetToSlugMap[serviceRequest.targetDepartment];
     const hasDeptAccess = departmentAccess(user, requiredDeptSlug);
     const isStaff =
-      user.role === Role.ADMIN || user.role === Role.AGENT || hasDeptAccess;
+      user.role === Role.ADMIN || hasDeptAccess;
     const permission = user.departmentPermissions?.[requiredDeptSlug];
     const explicitlyDenied = permission === false || permission === "none";
     const isContributor =

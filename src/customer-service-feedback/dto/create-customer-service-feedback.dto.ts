@@ -1,4 +1,4 @@
-import { IsEmail, IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
+import { Matches, ValidateIf, IsEmail, IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
 import { CustomerServiceContactMethod, CustomerServiceFeedbackType } from '../entities/customer-service-feedback.entity';
 
 export class CreateCustomerServiceFeedbackDto {
@@ -9,16 +9,17 @@ export class CreateCustomerServiceFeedbackDto {
   @IsEnum(CustomerServiceContactMethod)
   contactMethod: CustomerServiceContactMethod;
 
-  @IsOptional()
+  @ValidateIf(dto => dto.contactMethod === 'email')
   @IsEmail()
   email?: string;
 
-  @IsOptional()
-  @IsString()
+  @ValidateIf(dto => dto.contactMethod === 'phone')
+  @Matches(/^\+?[0-9٠-٩][0-9٠-٩ -]{5,38}[0-9٠-٩]$/)
   @MaxLength(40)
   phoneNumber?: string;
 
   @IsString()
+  @Matches(/\S/)
   question: string;
 
   @IsOptional()

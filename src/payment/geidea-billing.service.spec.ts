@@ -14,7 +14,7 @@ describe('Geidea billing fulfillment', () => {
   let manager: EntityManager;
   let billing: GeideaBillingService;
   beforeEach(() => {
-    rows = new Map([[User, [{ id: userId, departments: [], departmentPermissions: {} }]], [Invoice, []],
+    rows = new Map<unknown, Record<string, unknown>[]>([[User, [{ id: userId, departments: [], departmentPermissions: {} }]], [Invoice, []],
       [Subscription, [{ id: subscriptionId, userId, amount: 200, status: SubscriptionStatus.PENDING,
         subscriptionType: SubscriptionType.MONTHLY, selectedDepartments: ['legal'],
         startDate: '2026-01-01', endDate: '2026-02-01' }]], [FinancialTransaction, []]]);
@@ -36,26 +36,25 @@ describe('Geidea billing fulfillment', () => {
     billing = new GeideaBillingService(subscriptions);
   });
 
-  it('persists an unpaid top-up invoice before checkout without increasing the balance', async () => {
-    const invoice = await billing.prepare({ walletTopupAmount: 50.25 }, { id: userId }, manager);
-    expect(invoice.total).toBe(50.25);
-    expect(invoice.userId).toBe(userId);
-    expect(invoice.status).toBe(InvoiceStatus.UNPAID);
-    expect(invoice.referenceType).toBe('GeideaWalletTopup');
+  it.each([50.25, 0, -1, 0.001, 10001, NaN, Infinity])('rejects new top-ups %s without creating an invoice', async amount => {
+    await expect(billing.prepare({ walletTopupAmount: amount }, { id: userId }, manager)).rejects.toThrow('Direct payment');
+    expect(rows.get(Invoice)).toHaveLength(0);
     expect(rows.get(FinancialTransaction)).toHaveLength(0);
   });
 
-  it.each([0, -1, 0.001, 10001, NaN, Infinity])('rejects invalid top-up amount %s before creating a record', async amount => {
-    await expect(billing.prepare({ walletTopupAmount: amount }, { id: userId }, manager)).rejects.toThrow('amount');
-    expect(rows.get(Invoice)).toHaveLength(0);
+  it('preserves settlement of a historical top-up already paid at the gateway', async () => {
+    const invoice = { id: randomUUID(), userId, total: 75, referenceType: 'GeideaWalletTopup', referenceId: userId } as Invoice;
+    await billing.fulfillInvoice(invoice, 'gateway-order', manager);
+    expect(rows.get(FinancialTransaction)![0]).toMatchObject({ amount: 75, toUserId: userId, status: TransactionStatus.COMPLETED, type: 'deposit' });
   });
 
-  it('creates a completed deposit for a verified top-up', async () => {
-    const invoice = await billing.prepare({ walletTopupAmount: 75 }, { id: userId }, manager);
-    await billing.fulfillInvoice(invoice, 'gateway-order', manager);
-    const deposits = rows.get(FinancialTransaction)!;
-    expect(deposits).toHaveLength(1);
-    expect(deposits[0]).toMatchObject({ amount: 75, toUserId: userId, status: TransactionStatus.COMPLETED, type: 'deposit' });
+  it.each([SubscriptionStatus.PENDING, SubscriptionStatus.ACTIVE])('does not invoice or settle zero dues (%s)', async status => {
+    Object.assign(rows.get(Subscription)![0], { amount: '0.00', status });
+    await expect(billing.prepare({ subscriptionId }, { id: userId }, manager)).rejects.toThrow();
+    const invoice = { id: randomUUID(), userId, total: 0, referenceType: 'GeideaSubscription', referenceId: subscriptionId } as Invoice;
+    await expect(billing.fulfillInvoice(invoice, 'order', manager)).rejects.toThrow();
+    expect(rows.get(Invoice)).toHaveLength(0);
+    expect(rows.get(FinancialTransaction)).toHaveLength(0);
   });
 
   it('uses the stored subscription price and reuses its pending invoice', async () => {
@@ -71,7 +70,8 @@ describe('Geidea billing fulfillment', () => {
     expect(rows.get(Invoice)).toHaveLength(0);
   });
 
-  it('activates a paid subscription and grants its departments in the transaction', async () => {
+  it('activates a paid legal subscription for an assigned legal account in the transaction', async () => {
+    rows.get(User)![0].role = 'legal';
     const invoice = await billing.prepare({ subscriptionId }, { id: userId }, manager);
     await billing.fulfillInvoice(invoice, 'gateway-order', manager);
     expect(rows.get(Subscription)![0]).toMatchObject({ status: SubscriptionStatus.ACTIVE, paymentReference: 'geidea:gateway-order' });
@@ -79,6 +79,16 @@ describe('Geidea billing fulfillment', () => {
     expect(rows.get(User)![0].departments).toEqual(['legal']);
     expect(rows.get(User)![0].departmentPermissions.legal).toBe(true);
     expect(rows.get(FinancialTransaction)![0]).toMatchObject({ referenceType: 'geidea_payment', fromUserId: userId, amount: 200 });
+  });
+
+  it('settles a payment without adding legal staff permissions after reassignment to broker', async () => {
+    rows.get(User)![0].role = 'legal';
+    const invoice = await billing.prepare({ subscriptionId }, { id: userId }, manager);
+    rows.get(User)![0].role = 'broker';
+    await billing.fulfillInvoice(invoice, 'gateway-order', manager);
+    expect(rows.get(Subscription)![0].status).toBe(SubscriptionStatus.ACTIVE);
+    expect(rows.get(User)![0]).toMatchObject({ role: 'broker', departments: [], departmentPermissions: {} });
+    expect(rows.get(FinancialTransaction)).toHaveLength(1);
   });
 
   it('rejects settlement if the stored subscription price changed', async () => {

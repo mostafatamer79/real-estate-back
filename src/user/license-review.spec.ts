@@ -33,6 +33,31 @@ describe("license evidence and review", () => {
     });
     return { service, user, saveReview };
   };
+  it("requires company registration before broker review and preserves the applicant role", async () => {
+    const { service, user } = make({ role: Role.VIEWER, brokerType: "office" });
+    const application = { requestedRole: Role.BROKER, falLicenseNumber: "123" };
+    await expect(service.submitLicenseApplication("u", application)).rejects.toThrow("commercial registration");
+    await service.updateUserDetails("u", { commercialRegistrationNumber: "12345" });
+    await service.submitLicenseApplication("u", application);
+    expect(user).toMatchObject({ role: Role.VIEWER, requestedRole: Role.BROKER,
+      brokerType: "office", agentVerificationStatus: VerifyStatus.PENDING });
+    await service.reviewLicenseApplication("u", VerifyStatus.VERIFIED);
+    expect(user.role).toBe(Role.BROKER);
+  });
+
+  it.each([{ brokerType: "office" as const, commercialRegistrationNumber: "456" },
+    { licenseIssueDate: new Date("2025-01-01") }])("reviews changed broker evidence %j", async (patch) => {
+    const { service, user } = make();
+    await service.updateUserDetails("u", patch);
+    expect(user.agentVerificationStatus).toBe(VerifyStatus.PENDING);
+  });
+
+  it("keeps legacy license evidence in sync on resubmission", async () => {
+    const { service, user } = make({ role: Role.VIEWER, agentLicenseNumber: "old" });
+    await service.submitLicenseApplication("u", { requestedRole: Role.AGENT, falLicenseNumber: "456" });
+    expect(user).toMatchObject({ role: Role.VIEWER, requestedRole: Role.AGENT, falLicenseNumber: "456", agentLicenseNumber: "456" });
+  });
+
   it("retains approval when saving an unchanged license number", async () => {
     const { service, user } = make();
     await service.updateUserDetails("u", {

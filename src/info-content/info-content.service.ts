@@ -1,13 +1,17 @@
-import { Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { InfoTab } from './entities/info-tab.entity';
 import { InfoBlock } from './entities/info-block.entity';
-import { DEFAULT_INFO_BLOCKS, DEFAULT_INFO_TABS } from './default-info-content';
+import { DEFAULT_INFO_BLOCKS, DEFAULT_INFO_TABS, IP_BLOCK, IP_KEY, IP_TAB } from './default-info-content';
 import { CreateInfoTabDto } from './dto/create-info-tab.dto';
 import { UpdateInfoTabDto } from './dto/update-info-tab.dto';
 import { CreateInfoBlockDto } from './dto/create-info-block.dto';
 import { UpdateInfoBlockDto } from './dto/update-info-block.dto';
+import { PolicyVisibilityDto } from './dto/policy-visibility.dto';
+
+const AGREEMENT_KEYS = ['terms', 'usage', 'privacy'];
+const POLICY_KEYS = [...AGREEMENT_KEYS, IP_KEY];
 
 @Injectable()
 export class InfoContentService implements OnModuleInit {
@@ -21,6 +25,20 @@ export class InfoContentService implements OnModuleInit {
 
   async onModuleInit() {
     await this.ensureSeeded({ failSilently: true });
+    if (!this.schemaReady) return;
+    // Upgrade populated installations without replacing any administrator edits.
+    await this.tabsRepo.manager.transaction(async manager => {
+      // Keep missing legacy sections editable without restoring deleted text.
+      await manager.createQueryBuilder().insert().into(InfoTab)
+        .values(DEFAULT_INFO_TABS.filter(tab => AGREEMENT_KEYS.includes(tab.key)))
+        .orIgnore().execute();
+      const result = await manager.createQueryBuilder().insert().into(InfoTab)
+        .values(IP_TAB).orIgnore().returning('id').execute();
+      const tabId = result.raw[0]?.id;
+      if (!tabId) return;
+      const { labelAr, labelEn, textAr, textEn, sortOrder } = IP_BLOCK;
+      await manager.insert(InfoBlock, { tabId, labelAr, labelEn, textAr, textEn, sortOrder });
+    });
   }
 
   private isMissingRelationError(error: unknown): boolean {
@@ -32,47 +50,17 @@ export class InfoContentService implements OnModuleInit {
     );
   }
 
-  private buildDefaultContent() {
-    const tabs = DEFAULT_INFO_TABS.map((tab, idx) => ({
-      id: `default-tab-${idx}`,
-      key: tab.key,
-      titleAr: tab.titleAr,
-      titleEn: tab.titleEn,
-      sortOrder: tab.sortOrder ?? 0,
-      createdAt: new Date(0),
-      updatedAt: new Date(0),
-    })) as InfoTab[];
-
-    const tabIdByKey = new Map(tabs.map((tab) => [tab.key, tab.id]));
-    const blocks = DEFAULT_INFO_BLOCKS.map((block, idx) => ({
-      id: `default-block-${idx}`,
-      tabId: tabIdByKey.get(block.tabKey) ?? '',
-      labelAr: block.labelAr,
-      labelEn: block.labelEn,
-      textAr: block.textAr,
-      textEn: block.textEn,
-      sortOrder: block.sortOrder ?? 0,
-      createdAt: new Date(0),
-      updatedAt: new Date(0),
-    })) as InfoBlock[];
-
-    return { tabs, blocks };
-  }
-
   private async ensureSeeded(options?: { failSilently?: boolean }) {
     try {
-      const [tabCount, blockCount] = await Promise.all([
-        this.tabsRepo.count(),
-        this.blocksRepo.count(),
-      ]);
+      const tabCount = await this.tabsRepo.count();
       this.schemaReady = true;
-      if (tabCount > 0 && blockCount > 0) return;
+      if (tabCount > 0) return;
       await this.seedDefaults();
     } catch (error) {
       if (this.isMissingRelationError(error) && options?.failSilently) {
         this.schemaReady = false;
         this.logger.warn(
-          'Info content tables are missing. Skipping DB seed and using fallback defaults until the schema is created.',
+          'Info content tables are missing. Policies are unavailable until the schema is created.',
         );
         return;
       }
@@ -125,7 +113,7 @@ export class InfoContentService implements OnModuleInit {
   async getAll() {
     await this.ensureSeeded({ failSilently: true });
     if (!this.schemaReady) {
-      return this.buildDefaultContent();
+      throw new ServiceUnavailableException('Policy content unavailable');
     }
 
     const tabs = await this.tabsRepo.find({ order: { sortOrder: 'ASC', createdAt: 'ASC' } });
@@ -134,6 +122,32 @@ export class InfoContentService implements OnModuleInit {
       ? await this.blocksRepo.find({ where: { tabId: In(tabIds) }, order: { sortOrder: 'ASC', createdAt: 'ASC' } })
       : [];
     return { tabs, blocks };
+  }
+
+  async getPublished() {
+    const { tabs, blocks } = await this.getAll();
+    const visible = tabs.filter(tab => POLICY_KEYS.includes(tab.key) && tab.isVisible);
+    const keys = new Map(visible.map(tab => [tab.id, tab.key]));
+    // Match unlabeled copies even when the standalone policy is currently hidden.
+    const ipId = tabs.find(tab => tab.key === IP_KEY)?.id;
+    const ipText = (block: Pick<InfoBlock, 'textAr' | 'textEn'>) =>
+      JSON.stringify([block.textAr.trim(), block.textEn.trim()]);
+    const copies = new Set(blocks.filter(block => block.tabId === ipId).map(ipText));
+    copies.add(ipText(IP_BLOCK));
+    const published = blocks.filter(block => {
+      const key = keys.get(block.tabId);
+      if (!key || !(block.textAr.trim() || block.textEn.trim())) return false;
+      if (key === IP_KEY) return true;
+      const label = block.labelAr + ' ' + block.labelEn;
+      return !/(?:ال)?ملكية (?:ال)?فكرية|intellectual property/i.test(label) && !copies.has(ipText(block));
+    });
+    const populated = new Set(published.map(block => block.tabId));
+    return { tabs: visible.filter(tab => populated.has(tab.id)), blocks: published };
+  }
+
+  async setVisibility({ target, visible }: PolicyVisibilityDto) {
+    const keys = target === 'all' ? POLICY_KEYS : target === IP_KEY ? [IP_KEY] : AGREEMENT_KEYS;
+    await this.tabsRepo.update({ key: In(keys) }, { isVisible: visible });
   }
 
   // Tabs CRUD
@@ -145,6 +159,9 @@ export class InfoContentService implements OnModuleInit {
   async updateTab(id: string, dto: UpdateInfoTabDto) {
     const item = await this.tabsRepo.findOne({ where: { id } });
     if (!item) throw new NotFoundException('Tab not found');
+    if (POLICY_KEYS.includes(item.key) && dto.key !== undefined && dto.key !== item.key) {
+      throw new BadRequestException('Policy URLs are fixed');
+    }
     Object.assign(item, dto);
     return this.tabsRepo.save(item);
   }
@@ -152,6 +169,7 @@ export class InfoContentService implements OnModuleInit {
   async deleteTab(id: string) {
     const item = await this.tabsRepo.findOne({ where: { id } });
     if (!item) throw new NotFoundException('Tab not found');
+    if (POLICY_KEYS.includes(item.key)) throw new BadRequestException('Hide the policy instead of deleting it');
     await this.tabsRepo.remove(item);
   }
 

@@ -39,7 +39,10 @@ export class SubscriptionGuard implements CanActivate {
     if (shouldSkip) return true;
 
     // ── 2. Get authenticated user ─────────────────────────────────────────────
-    const req = context.switchToHttp().getRequest();
+    const req = context.switchToHttp().getRequest<{
+      method: string;
+      user?: { id: string; userId?: string; role: Role; nafathVerifiedAt?: Date | string | null };
+    }>();
     const user = req.user;
 
     // If no user (public route or JWT already rejected), let other guards handle.
@@ -67,20 +70,13 @@ export class SubscriptionGuard implements CanActivate {
     }
 
     // ── 3. Check subscription status ─────────────────────────────────────────
-    try {
-      const status = await this.subscriptionService.getSubscriptionStatus(
-        user.userId || user.id,
+    const status = await this.subscriptionService.getSubscriptionStatus(
+      user.userId || user.id,
+    );
+    if (!status.active) {
+      throw new ForbiddenException(
+        'Your subscription has expired. Please contact support to renew.',
       );
-
-      if (!status.active) {
-        throw new ForbiddenException(
-          'Your subscription has expired. Please contact support to renew.',
-        );
-      }
-    } catch (err) {
-      // Re-throw ForbiddenException as-is; swallow "User not found" for
-      // service-account tokens that have no subscription.
-      if (err instanceof ForbiddenException) throw err;
     }
 
     return true;

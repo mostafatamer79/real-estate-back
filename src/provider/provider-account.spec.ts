@@ -105,6 +105,8 @@ describe("provider registration scope and historical type compatibility", () => 
         value: JSON.stringify(
           key === "provider_specializations"
             ? [
+                { id: "building", title: "Builder", enabled: true, categories: ["construction"] },
+                { id: "marketing", title: "Photographer", enabled: true, categories: ["marketing"] },
                 {
                   id: "previous",
                   title: "تخصص سابق",
@@ -139,6 +141,41 @@ describe("provider registration scope and historical type compatibility", () => 
     );
     return service;
   };
+  it("validates and stores department answers when the web form sends no general services", async () => {
+    const input = {
+      kind: "general", destination: "legal", city: "الرياض",
+      requestedCategories: [], requestedServices: [], deliveryModes: ["online"],
+    } as const;
+    await expect(setup(false).apply("p", input as never)).rejects.toThrow("Required provider field");
+    await expect(setup(false).apply("p", {
+      ...input, registrationAnswers: { details: "Document review" },
+    } as never)).resolves.toMatchObject({
+      status: "pending", registrationAnswers: { details: "Document review" },
+      categories: [], services: [],
+    });
+  });
+
+  it.each([
+    { destination: "marketing", kind: "notary", licenseNumber: "1", licenseDocument: "https://example.test/document.pdf" },
+    { destination: "marketing", requestedCategories: ["construction"] },
+    { destination: "legal", requestedServices: [{ category: "marketing", service: "photos" }] },
+  ])("rejects mixed application scopes %j", async (input) => {
+    await expect(setup(false).apply("p", {
+      kind: "general", city: "الرياض", deliveryModes: ["online"], ...input,
+    } as never)).rejects.toThrow("destination");
+  });
+
+  it("matches marketing applications to marketing specializations without general service grants", async () => {
+    const input = {
+      destination: "marketing" as const, kind: "general" as const, city: "Riyadh",
+      deliveryModes: ["online" as const], requestedCategories: [],
+    };
+    await expect(setup(false).apply("p", { ...input, specializationId: "building" }))
+      .rejects.toThrow("provider type");
+    await expect(setup(false).apply("p", { ...input, specializationId: "marketing" }))
+      .resolves.toMatchObject({ specializationTitle: "Photographer", categories: [], services: [] });
+  });
+
   it("requires branch answers when the applicant selects its entire parent category", async () => {
     await expect(
       setup(true).apply("p", {

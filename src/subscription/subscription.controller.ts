@@ -56,6 +56,12 @@ export class SubscriptionController {
     return await this.subscriptionService.getSubscriptionStatus(targetId);
   }
 
+  @Get('eligible-departments')
+  async eligibleDepartments(@Request() req, @Query('userId') userId?: string) {
+    const target = req.user.role === 'admin' && userId ? userId : req.user.userId;
+    return this.subscriptionService.eligibleDepartments(target);
+  }
+
   @Get('department-pricing')
   async getDepartmentPricing() {
     return await this.subscriptionService.getDepartmentPricing();

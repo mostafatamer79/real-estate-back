@@ -8,6 +8,7 @@ import {
   UnauthorizedException,
 } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
+import { loginOtp } from "../user/login-otp";
 import { UserService } from "../user/user.service";
 import { CreateUserDto } from "../user/create-user-dto";
 import { LoginDto } from "./login-dto";
@@ -63,7 +64,7 @@ export class AuthService {
     return { accessToken, refreshToken };
   }
 
-  async register(input: CreateUserDto) {
+  async register(input: Partial<CreateUserDto>) {
     // Registration also starts returning-user OTP login. Only accept contact
     // and display-name fields; identities and privileged roles are server-owned.
     const createUserDto = {
@@ -81,7 +82,7 @@ export class AuthService {
       throw new BadRequestException("Email or phone is required");
     }
 
-    if (createUserDto.phone && !createUserDto.email) {
+    if (createUserDto.phone) {
       throw new BadRequestException("Phone OTP is not supported yet");
     }
 
@@ -89,11 +90,7 @@ export class AuthService {
     const expireOtp = Date.now() + 5 * 60 * 1000;
     createUserDto.expiredOtp = new Date(expireOtp);
 
-    if (createUserDto.phone) {
-      await this.userService.createUserByphone(createUserDto, otp);
-    } else if (createUserDto.email) {
-      await this.userService.createUserByemail(createUserDto, otp);
-    }
+    await this.userService.createUserByemail(createUserDto, otp);
 
     await this.generateAndSendOtp(createUserDto, otp);
 
@@ -148,10 +145,10 @@ export class AuthService {
 
     const otpString = String(otp).trim();
     const expireTime = new Date(user.expireOtp).getTime();
-    if (now >= expireTime) {
+    if (!Number.isFinite(expireTime) || now >= expireTime) {
       throw new UnauthorizedException("auth.otp_expired");
     }
-    if (user.otp !== otpString) {
+    if (user.otp !== loginOtp(user, otpString)) {
       this.otpAttempts.set(
         normalizedIdentifier,
         attempt && attempt.expiresAt > now
@@ -160,14 +157,14 @@ export class AuthService {
       );
       throw new UnauthorizedException("auth.otp_invalid");
     }
+    if (!(await this.userService.consumeLoginOtp(user))) {
+      throw new UnauthorizedException("auth.otp_invalid");
+    }
     this.otpAttempts.delete(normalizedIdentifier);
 
-    // Activate user
     user.isActive = true;
     user.otp = null; // Remove OTP after success
     user.expireOtp = null;
-
-    await this.userService.updateUser(user);
 
     // Log activity
     await this.activityService.create(
@@ -218,7 +215,7 @@ export class AuthService {
       });
 
       const user = await this.userService.findOne(payload.sub);
-      if (user) {
+      if (user?.isActive) {
         const tokens = await this.generateTokens(user);
         return {
           ...tokens,
@@ -321,20 +318,14 @@ export class AuthService {
     this.otpResends.set(normalizedIdentifier, Date.now());
     const expireOtp = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes from now
 
-    // Update user with new OTP
-    user.otp = newOtp;
-    user.expireOtp = expireOtp;
-
     if (!user.email) {
       throw new BadRequestException(
         "Email OTP is not available for this account",
       );
     }
 
-    // Send the OTP via email
+    await this.userService.renewLoginOtp(user, newOtp, expireOtp);
     await this.mailService.sendOtp(user, newOtp);
-
-    await this.userService.updateUser(user);
 
     return {
       message: "auth.new_otp_sent",

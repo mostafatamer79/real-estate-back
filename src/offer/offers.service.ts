@@ -2,7 +2,9 @@ import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/commo
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Offer } from './offer-entity';
+import { storeOfferFiles, type MediaField } from './offer-media';
 import { CreateOfferDto, UpdateOfferDto } from './create-offer.dto';
+import { departmentAccess, deniedDepartment, isPropertyAccount } from '../service/department-access';
 import { Role, User } from '../user/user-entity';
 import { PurchaseRequest, PurchaseRequestStatus } from './entities/purchase-request.entity';
 import { VisitRequest, VisitStatus, VisitType } from './entities/visit-request.entity';
@@ -11,6 +13,26 @@ import { SettingsService } from '../settings/settings.service';
 
 import { OfferView } from './entities/offer-view.entity';
 import { OfferReport, OfferReportStatus } from './entities/offer-report.entity';
+
+export type OfferActor = User & { userId?: string; sub?: string };
+type OfferFilters = {
+  status?: string;
+  city?: string;
+  propertyType?: string;
+  minPrice?: number;
+  maxPrice?: number;
+  isActive?: boolean;
+};
+
+const PUBLIC_STATUSES = ['published', 'active'];
+const PUBLIC_FIELDS = [
+  'id', 'propertyType', 'length', 'width', 'area', 'propertyAge', 'direction', 'price',
+  'city', 'neighborhood', 'streetWidth', 'deedType', 'propertyCondition', 'rooms', 'bathrooms',
+  'livingRooms', 'kitchens', 'floors', 'apartments', 'hasMaidRoom', 'hasRoof', 'hasExternalAnnex',
+  'buildingArea', 'hasGarage', 'hasPool', 'hasElevator', 'furnitureStatus', 'additionalNotes',
+  'mediaFiles', 'threeDVideos', 'video3d', 'locationUrl', 'dealType', 'mainCategory', 'status',
+  'views', 'isActive', 'userId', 'createdAt', 'updatedAt',
+] satisfies (keyof Offer)[];
 
 @Injectable()
 export class OffersService {
@@ -33,12 +55,12 @@ export class OffersService {
   ) {}
 
   private async getOwnerIds(ownerId: string): Promise<string[]> {
-    const user = await this.userRepository.findOne({ where: { id: ownerId } });
+    const user = await this.userRepository.findOne({ where: { id: ownerId }, select: { role: true } });
     if (!user) return [ownerId];
     
     // Use Role.MANGER from user-entity
     if (user.role === Role.MANGER) {
-        const subUsers = await this.userRepository.find({ where: { parentId: ownerId } });
+        const subUsers = await this.userRepository.find({ where: { parentId: ownerId }, select: { id: true } });
         return [ownerId, ...subUsers.map(u => u.id)];
     }
     
@@ -47,6 +69,9 @@ export class OffersService {
 
   // ✅ Increment view count by IP
   async incrementViewCount(offerId: string, ip: string): Promise<void> {
+    if (!await this.publicOffers().andWhere('offer.id = :offerId', { offerId }).getExists()) {
+      throw new NotFoundException('Offer not found');
+    }
     // Check if this IP has already viewed this offer in the last 24 hours
     const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
     
@@ -67,29 +92,55 @@ export class OffersService {
   }
 
 
-  // ✅ Create offer with user
-  async create(dto: CreateOfferDto, user: any): Promise<Offer> {
-    console.log('Creating offer for user:', user);
-    
-    // If admin provides a userId, use it; otherwise use the requester's ID
-    // If admin and no userId provided, it's anonymous
-    const targetUserId = (user.role === Role.ADMIN && dto.userId) 
-      ? dto.userId 
-      : (user.role === Role.ADMIN && !dto.userId ? null : (user.sub || user.userId || user.id));
+  private assertCanWrite(user: User) {
+    if (user.role === Role.ADMIN) return;
+    const permissions: unknown = user.departmentPermissions;
+    const readOnly = deniedDepartment(user, 'offers') || (permissions && typeof permissions === 'object'
+      && 'offers' in permissions && permissions.offers === 'view');
+    if (readOnly || !(isPropertyAccount(user.role) || departmentAccess(user, 'offers', true)
+      || departmentAccess(user, 'properties', true))) {
+      throw new ForbiddenException('Offer management permission required');
+    }
+  }
+
+  private assertStatusChange(offer: Offer, status: string, user: User) {
+    if (user.role === Role.ADMIN || offer.status === status) return;
+    if (!offer.isActive || !['draft', ...PUBLIC_STATUSES].includes(offer.status)) {
+      throw new ForbiddenException('Only admins can restore this offer');
+    }
+  }
+
+  private publicOffers() {
+    return this.offersRepository.createQueryBuilder('offer')
+      .select(PUBLIC_FIELDS.map(field => 'offer.' + field))
+      .leftJoin('offer.user', 'seller')
+      .addSelect(['seller.id', 'seller.firstName', 'seller.lastName', 'seller.role',
+        'seller.profileImage', 'seller.nafathVerifiedAt'])
+      .where('offer.isActive = TRUE')
+      .andWhere('offer.status IN (:...published)', { published: PUBLIC_STATUSES });
+  }
+
+  async create(dto: CreateOfferDto, user: OfferActor): Promise<Offer> {
+    this.assertCanWrite(user);
+    const targetUserId = user.role === Role.ADMIN ? dto.userId : user.sub || user.userId || user.id;
+    if (!targetUserId && user.role !== Role.ADMIN) throw new ForbiddenException('Authentication required');
 
     const offer = this.offersRepository.create({
       ...dto,
       userId: targetUserId,
-      department: dto.department || (user.departments && user.departments.length > 0 ? user.departments[0] : null),
+      department: user.role === Role.ADMIN ? dto.department ?? null
+        : user.departments?.find((name: string) => ['properties', 'offers'].includes(name)) ?? null,
       isActive: true,
     });
     return this.offersRepository.save(offer);
   }
 
-  // ✅ Get all offers with filters & ownership
-  async findAll(user: any, filters?: any): Promise<Offer[]> {
-    const query = this.offersRepository.createQueryBuilder('offer').where('1=1');
-
+  // Public browsing and admin moderation
+  async findAll(user: OfferActor | undefined, filters?: OfferFilters): Promise<Offer[]> {
+    // Public clients, including the map, request active listings. The admin grid needs all states.
+    const query = user?.role === Role.ADMIN && filters?.isActive !== true
+      ? this.offersRepository.createQueryBuilder('offer')
+      : this.publicOffers();
 
     if (filters?.status) query.andWhere('offer.status = :status', { status: filters.status });
     if (filters?.propertyType) query.andWhere('offer.propertyType = :propertyType', { propertyType: filters.propertyType });
@@ -98,33 +149,30 @@ export class OffersService {
     if (filters?.maxPrice) query.andWhere('offer.price <= :maxPrice', { maxPrice: filters.maxPrice });
     if (filters?.isActive !== undefined) query.andWhere('offer.isActive = :isActive', { isActive: filters.isActive });
 
-    // Scoping
-    if (user && user.role !== Role.ADMIN) {
-      const departments = user.departments || [];
-      const userId = user.sub || user.userId || user.id;
-      const ownerIds = await this.getOwnerIds(userId);
-      
-      if (departments.length > 0) {
-        query.andWhere('(offer.userId IN (:...ownerIds) OR offer.department IN (:...departments))', { ownerIds, departments });
-      } else {
-        query.andWhere('offer.userId IN (:...ownerIds)', { ownerIds });
-      }
-    }
-
     return query.orderBy('offer.createdAt', 'DESC').getMany();
   }
 
-
-
-  // ✅ Get single offer
-  async findOne(id: string, user: any): Promise<Offer> {
-    const offer = await this.offersRepository.findOne({ where: { id } });
-    if (!offer) throw new NotFoundException('Offer not found');
-    return offer;
+  async findOne(id: string, user: OfferActor | undefined): Promise<Offer> {
+    const detail = this.publicOffers().andWhere('offer.id = :id', { id });
+    if (user?.id || user?.userId) detail.addSelect(['seller.phone', 'seller.email']);
+    const published = await detail.getOne();
+    if (published) return published;
+    const requesterId = user?.userId || user?.id || user?.sub;
+    if (user && (requesterId || user.role === Role.ADMIN)) {
+      const query = this.offersRepository.createQueryBuilder('offer').where('offer.id = :id', { id });
+      if (user.role !== Role.ADMIN && requesterId) {
+        query.andWhere('offer.userId IN (:...ownerIds)', { ownerIds: await this.getOwnerIds(requesterId) });
+      }
+      const own = await query.getOne();
+      if (own) return own;
+    }
+    throw new NotFoundException('Offer not found');
   }
 
-  private async findOwnedOrManaged(id: string, user: any): Promise<Offer> {
-    const offer = await this.findOne(id, user);
+  private async findOwnedOrManaged(id: string, user: OfferActor): Promise<Offer> {
+    this.assertCanWrite(user);
+    const offer = await this.offersRepository.findOne({ where: { id }, loadEagerRelations: false });
+    if (!offer) throw new NotFoundException('Offer not found');
     if (user?.role === Role.ADMIN) return offer;
 
     const requesterId = user?.sub || user?.userId || user?.id;
@@ -137,21 +185,25 @@ export class OffersService {
   }
 
   // ✅ Update offer
-  async update(id: string, dto: UpdateOfferDto, user: any): Promise<Offer> {
+  async update(id: string, dto: UpdateOfferDto, user: OfferActor): Promise<Offer> {
     const offer = await this.findOwnedOrManaged(id, user);
+    if (user.role !== Role.ADMIN && (dto.userId !== undefined || dto.department !== undefined)) {
+      throw new ForbiddenException('Only admins can reassign an offer');
+    }
+    if (dto.status !== undefined) this.assertStatusChange(offer, dto.status, user);
     Object.assign(offer, dto);
     return this.offersRepository.save(offer);
   }
 
   // ✅ Soft delete
-  async remove(id: string, user: any): Promise<Offer> {
+  async remove(id: string, user: OfferActor): Promise<Offer> {
     const offer = await this.findOwnedOrManaged(id, user);
     offer.isActive = false;
     return this.offersRepository.save(offer);
   }
 
   // ✅ Toggle active (admin)
-  async setActive(id: string, isActive: boolean, user: any): Promise<Offer> {
+  async setActive(id: string, isActive: boolean, user: OfferActor): Promise<Offer> {
     const offer = await this.findOwnedOrManaged(id, user);
     if (user?.role !== Role.ADMIN) {
       throw new ForbiddenException('Only admins can change offer visibility');
@@ -161,46 +213,40 @@ export class OffersService {
   }
 
   // ✅ Hard delete
-  async delete(id: string, user: any): Promise<void> {
+  async delete(id: string, user: OfferActor): Promise<void> {
     const offer = await this.findOwnedOrManaged(id, user);
     await this.offersRepository.delete(offer.id);
   }
 
-  // ✅ Add media files
-  async addMedia(id: string, files: string[], user: any): Promise<Offer> {
+  async addMedia(id: string, files: Express.Multer.File[], field: MediaField, user: User): Promise<Offer> {
     const offer = await this.findOwnedOrManaged(id, user);
-    offer.mediaFiles = [...(offer.mediaFiles || []), ...files];
-    return this.offersRepository.save(offer);
-  }
-
-  // ✅ Add 3D videos
-  async addThreeDVideos(id: string, files: string[], user: any): Promise<Offer> {
-    const offer = await this.findOwnedOrManaged(id, user);
-    offer.threeDVideos = [...(offer.threeDVideos || []), ...files];
-    return this.offersRepository.save(offer);
+    const urls = await storeOfferFiles(id, files, field);
+    // Do not write a stale status or visibility flag back after a long upload.
+    await this.offersRepository.update(id, { [field]: [...(offer[field] || []), ...urls] });
+    return this.findOwnedOrManaged(id, user);
   }
 
   // ✅ Update status
-  async updateStatus(id: string, status: string, user: any): Promise<Offer> {
+  async updateStatus(id: string, status: string, user: OfferActor): Promise<Offer> {
     const offer = await this.findOwnedOrManaged(id, user);
+    this.assertStatusChange(offer, status, user);
     offer.status = status;
     return this.offersRepository.save(offer);
   }
 
   // ✅ Search offers
-  async search(searchTerm: string, user: any): Promise<Offer[]> {
-    const query = this.offersRepository.createQueryBuilder('offer')
-      .where('offer.city ILIKE :searchTerm OR offer.neighborhood ILIKE :searchTerm OR offer.propertyType ILIKE :searchTerm', { searchTerm: `%${searchTerm}%` })
-      .andWhere('offer.isActive = :isActive', { isActive: true });
-
-    if (user && user.role !== Role.ADMIN) query.andWhere('offer.userId = :userId', { userId: user.id });
+  async search(searchTerm: string): Promise<Offer[]> {
+    const query = this.publicOffers()
+      .andWhere('(offer.city ILIKE :term OR offer.neighborhood ILIKE :term OR offer.propertyType ILIKE :term)',
+        { term: `%${searchTerm}%` });
 
     return query.orderBy('offer.createdAt', 'DESC').getMany();
   }
 
   // ✅ Find offers by user
   async findByUser(userId: string): Promise<Offer[]> {
-    return this.offersRepository.find({ where: { userId }, order: { createdAt: 'DESC' } });
+    if (!userId) throw new ForbiddenException('Authentication required');
+    return this.offersRepository.find({ where: { userId }, loadEagerRelations: false, order: { createdAt: 'DESC' } });
   }
 
   async reportOffer(offerId: string, body: { reason?: string; message?: string }, user: any): Promise<OfferReport> {
@@ -264,8 +310,9 @@ export class OffersService {
 
   // ✅ Create Purchase Request
   async createPurchaseRequest(offerId: string, user: any): Promise<any> {
-    const offer = await this.findOne(offerId, user);
-    
+    const offer = await this.publicOffers().andWhere('offer.id = :offerId', { offerId }).getOne();
+    if (!offer) throw new NotFoundException('Offer not found');
+
     // 1. Create Purchase Request
     const purchaseRequest = this.purchaseRequestRepository.create({
       offerId: offer.id,

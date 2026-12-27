@@ -79,8 +79,13 @@ export class Subscription {
   @Column({
     type: 'enum',
     enum: PaymentMethod,
+    nullable: true,
   })
-  paymentMethod: PaymentMethod;
+  paymentMethod?: PaymentMethod;
+
+  // Snapshot the selected duration so a delayed checkout keeps its original term.
+  @Column({ type: 'integer', nullable: true })
+  durationDays?: number | null;
 
   @Column({
     type: 'enum',

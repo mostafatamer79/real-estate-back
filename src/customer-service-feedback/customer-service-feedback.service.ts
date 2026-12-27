@@ -1,11 +1,12 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Logger, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import {
   CustomerServiceFeedback,
-  CustomerServiceFeedbackStatus,
+  CustomerServiceFeedbackStatus, CustomerServiceFeedbackType,
 } from './entities/customer-service-feedback.entity';
 import { CreateCustomerServiceFeedbackDto } from './dto/create-customer-service-feedback.dto';
+import { UpdateComplaintPolicyDto } from './dto/update-complaint-policy.dto';
 import { UpdateCustomerServiceFeedbackDto } from './dto/update-customer-service-feedback.dto';
 import { Role, User } from '../user/user-entity';
 import { MailService } from '../mail/mail.service';
@@ -60,6 +61,27 @@ export class CustomerServiceFeedbackService {
     return null;
   }
 
+  async getComplaintPolicy(): Promise<UpdateComplaintPolicyDto> {
+    const [policy] = await this.repo.query<UpdateComplaintPolicyDto[]>(
+      'SELECT "procedureAr", "procedureEn", "timeframeAr", "timeframeEn" FROM complaint_policy WHERE singleton',
+    );
+    if (!policy) throw new NotFoundException('Complaint policy not configured');
+    return policy;
+  }
+
+  async updateComplaintPolicy(dto: UpdateComplaintPolicyDto): Promise<UpdateComplaintPolicyDto> {
+    const [policy] = await this.repo.query<UpdateComplaintPolicyDto[]>(
+      `INSERT INTO complaint_policy (singleton, "procedureAr", "procedureEn", "timeframeAr", "timeframeEn")
+       VALUES (true, $1, $2, $3, $4)
+       ON CONFLICT (singleton) DO UPDATE SET
+         "procedureAr" = EXCLUDED."procedureAr", "procedureEn" = EXCLUDED."procedureEn",
+         "timeframeAr" = EXCLUDED."timeframeAr", "timeframeEn" = EXCLUDED."timeframeEn"
+       RETURNING "procedureAr", "procedureEn", "timeframeAr", "timeframeEn"`,
+      [dto.procedureAr.trim(), dto.procedureEn.trim(), dto.timeframeAr.trim(), dto.timeframeEn.trim()],
+    );
+    return policy;
+  }
+
   async findAll(): Promise<any[]> {
     const items = await this.repo.find({
       order: { createdAt: 'DESC' },
@@ -99,11 +121,11 @@ export class CustomerServiceFeedbackService {
       params.userId = userId;
     }
     if (email) {
-      clauses.push('LOWER(feedback.email) = LOWER(:email)');
+      clauses.push('(feedback.userId IS NULL AND LOWER(feedback.email) = LOWER(:email))');
       params.email = email;
     }
     if (phone) {
-      clauses.push('feedback.phoneNumber = :phone');
+      clauses.push('(feedback.userId IS NULL AND feedback.phoneNumber = :phone)');
       params.phone = phone;
     }
 
@@ -115,47 +137,79 @@ export class CustomerServiceFeedbackService {
 
   async create(dto: CreateCustomerServiceFeedbackDto, userId?: string | null): Promise<CustomerServiceFeedback> {
     const item = this.repo.create({
+      type: dto.type ?? CustomerServiceFeedbackType.INQUIRY,
       name: dto.name,
       contactMethod: dto.contactMethod,
-      email: dto.email ?? null,
-      phoneNumber: dto.phoneNumber ?? null,
+      email: dto.contactMethod === 'email' ? dto.email : null,
+      phoneNumber: dto.contactMethod === 'phone' ? dto.phoneNumber : null,
       question: dto.question,
       pagePath: dto.pagePath ?? null,
       userId: userId ?? null,
       status: CustomerServiceFeedbackStatus.NEW,
     });
-    const saved = await this.repo.save(item);
+    const saved = await this.repo.manager.transaction(async manager => {
+      const complaint = item.type === CustomerServiceFeedbackType.COMPLAINT;
+      // Serialize allocation and roll back the counters if the insert fails.
+      const [numbers] = await manager.query(
+        'WITH n AS (UPDATE feedback_register SET registrations=registrations+1, complaints=complaints+$1 RETURNING *) SELECT * FROM n',
+        [complaint ? 1 : 0],
+      );
+      item.registrationNumber = numbers.registrations;
+      item.complaintNumber = complaint ? numbers.complaints : null;
+      return manager.save(item);
+    });
     await this.notifyAdmins(
       'تذكرة خدمة عملاء جديدة',
       `${saved.name} أرسل تذكرة جديدة`,
       { ticketId: saved.id, type: 'customer_service_ticket', action: 'created' },
-    );
+    ).catch(() => Logger.warn('Ticket saved but admin notification failed'));
     return saved;
   }
 
-  async update(id: string, dto: UpdateCustomerServiceFeedbackDto): Promise<CustomerServiceFeedback> {
-    const item = await this.repo.findOne({ where: { id } });
-    if (!item) throw new NotFoundException('Feedback not found');
-    item.status = dto.status;
-    return this.repo.save(item);
+  private async changeTicket(id: string, change: (item: CustomerServiceFeedback) => void) {
+    return this.repo.manager.transaction(async manager => {
+      const item = await manager.findOne(CustomerServiceFeedback, {
+        where: { id }, lock: { mode: 'pessimistic_write' },
+      });
+      if (!item) throw new NotFoundException('Feedback not found');
+      change(item);
+      if (item.status === CustomerServiceFeedbackStatus.RESOLVED && !item.closureNumber) {
+        const [number] = await manager.query(
+          'WITH n AS (UPDATE feedback_register SET closures=closures+1 RETURNING closures) SELECT * FROM n',
+        );
+        item.closureNumber = number.closures;
+        item.closedAt = new Date();
+      }
+      return manager.save(item);
+    });
+  }
+
+  async update(id: string, dto: UpdateCustomerServiceFeedbackDto) {
+    return this.changeTicket(id, item => {
+      if (item.status === dto.status) return;
+      if (item.closureNumber) throw new ConflictException('Ticket already closed');
+      if (dto.status === CustomerServiceFeedbackStatus.RESOLVED &&
+          item.type === CustomerServiceFeedbackType.COMPLAINT &&
+          (!item.adminReply?.trim() || item.status !== CustomerServiceFeedbackStatus.REPLIED)) {
+        throw new BadRequestException('Reply to the complaint before closing it');
+      }
+      if (dto.status !== CustomerServiceFeedbackStatus.RESOLVED && dto.status !== CustomerServiceFeedbackStatus.NEW)
+        throw new BadRequestException('Use the reply endpoint');
+      item.status = dto.status;
+    });
   }
 
   async replyAsAdmin(id: string, reply: string, adminId?: string | null): Promise<CustomerServiceFeedback> {
-    const item = await this.repo.findOne({ where: { id } });
-    if (!item) throw new NotFoundException('Feedback not found');
+    if (typeof reply !== 'string' || !reply.trim()) throw new BadRequestException('Reply required');
+    const saved = await this.changeTicket(id, item => {
+      if (item.closureNumber) throw new ConflictException('Ticket already closed');
+      item.adminReply = reply.trim();
+      item.adminRepliedAt = new Date();
+      item.adminRepliedById = adminId ?? null;
+      item.status = CustomerServiceFeedbackStatus.REPLIED;
+    });
 
-    item.adminReply = reply;
-    item.adminRepliedAt = new Date();
-    item.adminRepliedById = adminId ?? null;
-    item.status = CustomerServiceFeedbackStatus.REPLIED;
-    const saved = await this.repo.save(item);
-
-    const user = item.userId ? await this.userRepo.findOne({ where: { id: item.userId } }) : null;
-    const ticketUser = user || await this.findTicketUser(item);
-    const email = item.email || ticketUser?.email || null;
-    if (email) {
-      // await this.mailService.sendCustomerServiceReply(email, saved, reply);
-    }
+    const ticketUser = await this.findTicketUser(saved);
     await this.notifyUser(
       ticketUser?.id,
       'تم الرد على تذكرتك',
@@ -167,23 +221,18 @@ export class CustomerServiceFeedbackService {
   }
 
   async replyAsUser(id: string, reply: string, user: any): Promise<CustomerServiceFeedback> {
-    const item = await this.repo.findOne({ where: { id } });
-    if (!item) throw new NotFoundException('Feedback not found');
-
-    const userId = user?.id || user?.userId;
-    const email = user?.email || null;
-    const phone = user?.phone || null;
-    const ownsTicket =
-      (userId && item.userId === userId) ||
-      (email && item.email?.toLowerCase() === String(email).toLowerCase()) ||
-      (phone && item.phoneNumber === phone);
-
-    if (!ownsTicket) throw new NotFoundException('Feedback not found');
-
-    item.userReply = reply;
-    item.userRepliedAt = new Date();
-    item.status = CustomerServiceFeedbackStatus.CUSTOMER_REPLIED;
-    const saved = await this.repo.save(item);
+    if (typeof reply !== 'string' || !reply.trim()) throw new BadRequestException('Reply required');
+    const saved = await this.changeTicket(id, item => {
+      const ownsTicket = item.userId
+        ? item.userId === (user?.id || user?.userId)
+        : (user?.email && item.email?.toLowerCase() === user.email.toLowerCase()) ||
+          (user?.phone && item.phoneNumber === user.phone);
+      if (!ownsTicket) throw new NotFoundException('Feedback not found');
+      if (item.closureNumber) throw new ConflictException('Ticket already closed');
+      item.userReply = reply.trim();
+      item.userRepliedAt = new Date();
+      item.status = CustomerServiceFeedbackStatus.CUSTOMER_REPLIED;
+    });
     await this.notifyAdmins(
       'رد جديد من العميل',
       `${saved.name} رد على تذكرة خدمة العملاء`,

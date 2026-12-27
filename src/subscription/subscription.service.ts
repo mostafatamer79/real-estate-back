@@ -5,13 +5,17 @@ import {
   ForbiddenException,
 } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository, EntityManager } from "typeorm";
+import { packageAmount, subscriptionEnd } from "./subscription-period";
+import { Repository, EntityManager, IsNull, MoreThan, LessThanOrEqual } from "typeorm";
 import {
   Subscription,
   SubscriptionStatus,
   SubscriptionType,
 } from "./subscription.entity";
-import { User } from "../user/user-entity";
+import { Role, User } from "../user/user-entity";
+import { deniedDepartment, isPropertyAccount, roleAllowsWorkspace } from "../service/department-access";
+import { computeActivationState } from "../provider/provider-activation";
+import { providerLicenseExpired } from "../provider/provider-policy";
 import { Department } from "../user/department.enum";
 import { Property } from "../property/entities/property.entity";
 import { Unit } from "../property/entities/unit.entity";
@@ -131,6 +135,63 @@ export class SubscriptionService {
     return next;
   }
 
+  // A package pays for work the account can already perform. It cannot
+  // appoint staff, approve a provider or override an administrator's denial.
+  private canApplyDepartment(user: User, department: Department): boolean {
+    if (department === Department.EMPLOYEES || deniedDepartment(user, department)) return false;
+    if (!roleAllowsWorkspace(user.role, department)) return false;
+    if (isPropertyAccount(user.role) || user.role === Role.ADMIN ||
+        String(user.role) === department || user.role === department + "_admin") return true;
+    const grant = user.departmentPermissions?.[department] ??
+      (department === Department.FINANCE ? user.departmentPermissions?.financial : undefined);
+    return !!user.departments?.includes(department) || grant === true || grant === "manage" || grant === "view";
+  }
+
+  async eligibleDepartments(userId: string): Promise<Department[]> {
+    const user = await this.userRepository.findOne({
+      where: { id: userId },
+      select: ["id", "role", "departments", "departmentPermissions", "providerProfile", "isActive", "nafathVerifiedAt"],
+    });
+    if (!user) throw new NotFoundException("User not found");
+    return this.departmentsFor(user);
+  }
+
+  private departmentsFor(user: User): Department[] {
+    if (user.isActive === false) return [];
+    const profile = user.providerProfile;
+    const activeProvider = profile && computeActivationState(profile, user) === "active" &&
+      !providerLicenseExpired(profile);
+    return Object.values(Department).filter(dept => {
+      if (dept === Department.EMPLOYEES || this.canApplyDepartment(user, dept)) return true;
+      if (!activeProvider || (dept !== Department.LEGAL && dept !== Department.MARKETING)) return false;
+      if (profile.destination) return profile.destination === dept;
+      if (profile.kind === "notary") return dept === Department.LEGAL;
+      return !!profile.categories?.some(key => key === dept || key.startsWith(dept + "_"));
+    });
+  }
+
+  private async validateDepartments(userId: string, keys: string[], packagePlan: boolean) {
+    if (!keys.length) return;
+    this.checkDepartments(keys, packagePlan, await this.eligibleDepartments(userId));
+  }
+
+  private checkDepartments(keys: string[], packagePlan: boolean, eligible: Department[]) {
+    if (!keys.length) return;
+    const compatible = (key: string) => eligible.includes(this.administrationToDepartment[key]);
+    if (packagePlan ? !keys.some(compatible) : !keys.every(compatible)) {
+      throw new BadRequestException("الإدارات المختارة غير متاحة لهذا الدور");
+    }
+  }
+
+  private validateSubscriptionScope(subscription: Subscription) {
+    const custom = subscription.selectedDepartments;
+    return this.validateDepartments(
+      subscription.userId,
+      custom?.length ? custom : subscription.managementPackage?.administrations || [],
+      !custom?.length,
+    );
+  }
+
   async create(
     userId: string,
     createSubscriptionDto: CreateSubscriptionDto,
@@ -141,6 +202,9 @@ export class SubscriptionService {
     }
     if (!isAdmin && ![SubscriptionType.MONTHLY, SubscriptionType.YEARLY].includes(createSubscriptionDto.subscriptionType!)) {
       throw new BadRequestException('Choose a monthly or yearly package');
+    }
+    if (createSubscriptionDto.freePeriodDays != null && !isAdmin) {
+      throw new ForbiddenException("Only an administrator can grant a free period");
     }
     // Validate property or unit exists if provided
     if (createSubscriptionDto.propertyId) {
@@ -161,6 +225,24 @@ export class SubscriptionService {
       }
     }
 
+    return this.subscriptionRepository.manager.transaction(manager =>
+      this.createLocked(manager, userId, createSubscriptionDto, isAdmin),
+    );
+  }
+
+  private async createLocked(
+    manager: EntityManager, userId: string, createSubscriptionDto: CreateSubscriptionDto, isAdmin: boolean,
+  ): Promise<Subscription> {
+    // Serialize activation per customer, including retries from different tabs.
+    const user = await manager.findOne(User, {
+      where: { id: userId },
+      lock: { mode: "pessimistic_write" },
+      select: ["id", "role", "departments", "departmentPermissions", "providerProfile", "isActive", "nafathVerifiedAt"],
+    });
+    if (!user) throw new NotFoundException("User not found");
+    if (user.isActive === false) throw new BadRequestException("Account is inactive");
+    const grantDays = createSubscriptionDto.freePeriodDays;
+    let amount: number;
     let selectedDepartments = Array.isArray(
       createSubscriptionDto.selectedDepartments,
     )
@@ -173,36 +255,13 @@ export class SubscriptionService {
 
     if (createSubscriptionDto.packageId) {
       selectedPackage = await this.managementPackageService.findOne(
-        createSubscriptionDto.packageId,
+        createSubscriptionDto.packageId, manager,
       );
       if (!isAdmin && !selectedPackage.isActive) throw new BadRequestException('This package is unavailable');
       selectedDepartments = [];
       employeeSeats = 0;
 
-      let basePrice = 0;
-      if (createSubscriptionDto.subscriptionType === SubscriptionType.YEARLY) {
-        basePrice = Number(selectedPackage.yearlyPrice);
-      } else if (
-        createSubscriptionDto.subscriptionType === SubscriptionType.MONTHLY
-      ) {
-        basePrice = Number(selectedPackage.monthlyPrice);
-      }
-
-      if (basePrice > 0) {
-        const period =
-          createSubscriptionDto.subscriptionType === SubscriptionType.YEARLY
-            ? "yearly"
-            : "monthly";
-        const discountPeriod = selectedPackage.discountPeriod ?? "both";
-        const discount =
-          discountPeriod === "both" || discountPeriod === period
-            ? Number(selectedPackage.discount || 0)
-            : 0;
-        const discountAmount = basePrice * (discount / 100);
-        createSubscriptionDto.amount = basePrice - discountAmount;
-      } else {
-        createSubscriptionDto.amount = 0;
-      }
+      amount = packageAmount(selectedPackage, createSubscriptionDto.subscriptionType);
     } else {
       if (
         selectedDepartments.length === 0 &&
@@ -239,39 +298,53 @@ export class SubscriptionService {
             : Number(pricing.employeeSeatMonthlyPrice || 0);
         basePrice += employeeSeats * seatPrice;
       }
-      createSubscriptionDto.amount = basePrice;
+      if (!selectedDepartments.length) throw new BadRequestException("Choose a package or departments");
+      amount = Math.round(basePrice * 100) / 100;
     }
 
-    // Calculate end date based on subscription type
-    const startDate = new Date(createSubscriptionDto.startDate);
-    const endDate = new Date(startDate);
-
-    switch (createSubscriptionDto.subscriptionType) {
-      case SubscriptionType.YEARLY:
-        endDate.setFullYear(endDate.getFullYear() + 1);
-        break;
-      case SubscriptionType.MONTHLY:
-        endDate.setMonth(endDate.getMonth() + 1);
-        break;
-      case SubscriptionType.CUSTOM:
-        if (!createSubscriptionDto.customPeriodMonths) {
-          throw new BadRequestException(
-            "Custom period months required for custom subscription type",
-          );
-        }
-        endDate.setMonth(
-          endDate.getMonth() + createSubscriptionDto.customPeriodMonths,
-        );
-        break;
+    const keys = selectedPackage?.administrations ?? selectedDepartments;
+    const eligible = this.departmentsFor(user);
+    this.checkDepartments(keys, !!selectedPackage, eligible);
+    const slug = createSubscriptionDto.departmentSlug;
+    if (slug && selectedPackage) {
+      const department = this.administrationToDepartment[slug];
+      if (!eligible.includes(department) || (keys.length && !keys.some(key => this.administrationToDepartment[key] === department))) {
+        throw new BadRequestException("Department is unavailable");
+      }
     }
-
-    if (
-      !Number.isFinite(Number(createSubscriptionDto.amount)) ||
-      Number(createSubscriptionDto.amount) < 0
-    ) {
+    if (!Number.isFinite(amount) || amount < 0) {
       throw new BadRequestException("Invalid subscription amount");
     }
-    const isFreeSubscription = Number(createSubscriptionDto.amount) === 0;
+    if (grantDays != null) amount = 0;
+    if (amount === 0 && selectedPackage && !selectedPackage.isActive) {
+      throw new BadRequestException("This package is unavailable");
+    }
+    const isFreeSubscription = amount === 0;
+    const now = new Date();
+    const startDate = isFreeSubscription ? now : new Date(createSubscriptionDto.startDate);
+    const durationDays = grantDays ?? selectedPackage?.durationDays ?? null;
+    const customMonths = isAdmin && createSubscriptionDto.subscriptionType === SubscriptionType.CUSTOM
+      ? createSubscriptionDto.customPeriodMonths : undefined;
+    const endDate = isAdmin && grantDays == null && createSubscriptionDto.endDate
+      ? new Date(createSubscriptionDto.endDate)
+      : subscriptionEnd(startDate, createSubscriptionDto.subscriptionType, customMonths, durationDays);
+    if (endDate <= startDate) throw new BadRequestException("Invalid subscription end date");
+
+    if (isFreeSubscription) {
+      const active = await manager.find(Subscription, {
+        where: this.activeWhere(userId, now).map(filter => ({
+          ...filter, packageId: selectedPackage?.id ?? createSubscriptionDto.packageId ?? IsNull(),
+        })),
+      });
+      const existing = active.find(sub => selectedPackage ||
+        (sub.selectedDepartments.length === selectedDepartments.length &&
+          selectedDepartments.every(key => sub.selectedDepartments.includes(key))));
+      if (existing && isAdmin) {
+        throw new BadRequestException("يوجد اشتراك نشط بالفعل. عدّل مدته من سجل الاشتراكات.");
+      }
+      if (existing) return existing;
+    }
+
     const subscription = this.subscriptionRepository.create({
       userId,
       propertyId: createSubscriptionDto.propertyId,
@@ -282,29 +355,25 @@ export class SubscriptionService {
       packageId: createSubscriptionDto.packageId,
       managementPackage: selectedPackage,
       subscriptionType: createSubscriptionDto.subscriptionType,
-      customPeriodMonths: createSubscriptionDto.customPeriodMonths,
-      amount: createSubscriptionDto.amount,
+      customPeriodMonths: customMonths,
+      durationDays,
+      amount,
       startDate,
-      endDate:
-        isAdmin && createSubscriptionDto.endDate
-          ? new Date(createSubscriptionDto.endDate)
-          : endDate,
-      paymentMethod: createSubscriptionDto.paymentMethod,
+      endDate,
+      paymentMethod: isFreeSubscription ? undefined : createSubscriptionDto.paymentMethod,
       notes: createSubscriptionDto.notes,
-      paymentReference: createSubscriptionDto.paymentReference,
+      paymentReference: !isFreeSubscription && isAdmin ? createSubscriptionDto.paymentReference : undefined,
       status: isFreeSubscription
         ? SubscriptionStatus.ACTIVE
         : (isAdmin
             ? (createSubscriptionDto.status as SubscriptionStatus)
             : undefined) || SubscriptionStatus.PENDING,
-      paidAt: isFreeSubscription ? new Date() : undefined,
-      noExpiry: isAdmin && Boolean(createSubscriptionDto.noExpiry),
+      noExpiry: isAdmin && grantDays == null && Boolean(createSubscriptionDto.noExpiry),
     });
 
-    const savedSubscription =
-      await this.subscriptionRepository.save(subscription);
-    if (isFreeSubscription) {
-      await this.applyPackageDepartmentsToUser(savedSubscription);
+    const savedSubscription = await manager.save(Subscription, subscription);
+    if (savedSubscription.status === SubscriptionStatus.ACTIVE) {
+      await this.applyPackageDepartmentsToUser(savedSubscription, manager, user);
     }
     return savedSubscription;
   }
@@ -357,12 +426,14 @@ export class SubscriptionService {
     });
   }
 
+  private activeWhere(userId: string, now = new Date()) {
+    const active = { userId, status: SubscriptionStatus.ACTIVE, startDate: LessThanOrEqual(now) };
+    return [{ ...active, noExpiry: true }, { ...active, endDate: MoreThan(now) }];
+  }
+
   async findActiveSubscriptions(userId: string): Promise<Subscription[]> {
     return await this.subscriptionRepository.find({
-      where: {
-        userId,
-        status: SubscriptionStatus.ACTIVE,
-      },
+      where: this.activeWhere(userId),
       relations: ["property", "unit", "managementPackage"],
       order: { createdAt: "DESC" },
     });
@@ -395,9 +466,15 @@ export class SubscriptionService {
       throw new BadRequestException("Cannot update a cancelled subscription");
     }
 
+    const activating = updateSubscriptionDto.status === SubscriptionStatus.ACTIVE &&
+      subscription.status !== SubscriptionStatus.ACTIVE;
     Object.assign(subscription, updateSubscriptionDto);
-
-    return await this.subscriptionRepository.save(subscription);
+    const reapply = isAdmin && subscription.status === SubscriptionStatus.ACTIVE &&
+      (activating || updateSubscriptionDto.selectedDepartments !== undefined || updateSubscriptionDto.userId !== undefined);
+    if (reapply) await this.validateSubscriptionScope(subscription);
+    const saved = await this.subscriptionRepository.save(subscription);
+    if (reapply) await this.applyPackageDepartmentsToUser(saved);
+    return saved;
   }
 
   async cancel(
@@ -442,15 +519,19 @@ export class SubscriptionService {
       throw new BadRequestException("Subscription is already active");
     }
 
-    if (!isAdmin && Number(subscription.amount) > 0) {
+    if (!isAdmin && Number(subscription.amount) === 0) {
+      throw new BadRequestException("Select the available free package to activate it");
+    }
+    if (!isAdmin) {
       throw new BadRequestException(
         "Paid subscriptions must be confirmed by the payment gateway",
       );
     }
 
+    await this.validateSubscriptionScope(subscription);
     subscription.status = SubscriptionStatus.ACTIVE;
-    subscription.paidAt = new Date();
-    if (paymentMethod) {
+    if (Number(subscription.amount) > 0) subscription.paidAt = new Date();
+    if (paymentMethod && Number(subscription.amount) > 0) {
       subscription.paymentMethod = paymentMethod;
     }
 
@@ -474,7 +555,8 @@ export class SubscriptionService {
     if (
       !subscription ||
       subscription.userId !== userId ||
-      subscription.status !== SubscriptionStatus.PENDING
+      subscription.status !== SubscriptionStatus.PENDING ||
+      !(Number(subscription.amount) > 0)
     ) {
       throw new BadRequestException("Subscription is not payable");
     }
@@ -486,15 +568,9 @@ export class SubscriptionService {
     if (new Date(subscription.startDate) <= today) {
       subscription.startDate = today;
       if (!subscription.noExpiry) {
-        const months =
-          subscription.subscriptionType === SubscriptionType.YEARLY
-            ? 12
-            : subscription.subscriptionType === SubscriptionType.CUSTOM
-              ? Number(subscription.customPeriodMonths || 1)
-              : 1;
-        const end = new Date(today);
-        end.setMonth(end.getMonth() + months);
-        subscription.endDate = end;
+        subscription.endDate = subscriptionEnd(
+          today, subscription.subscriptionType, subscription.customPeriodMonths, subscription.durationDays,
+        );
       }
     }
     const saved = await manager.save(Subscription, subscription);
@@ -505,17 +581,18 @@ export class SubscriptionService {
   private async applyPackageDepartmentsToUser(
     subscription: Subscription,
     manager?: EntityManager,
+    lockedUser?: User,
   ): Promise<void> {
     if (!subscription.userId) return;
 
-    const user = manager
+    const user = lockedUser ?? (manager
       ? await manager.findOne(User, {
           where: { id: subscription.userId },
           lock: { mode: "pessimistic_write" },
         })
       : await this.userRepository.findOne({
           where: { id: subscription.userId },
-        });
+        }));
     if (!user) return;
 
     const packageAdministrations = Array.isArray(
@@ -534,7 +611,7 @@ export class SubscriptionService {
         (administrationKey) =>
           this.administrationToDepartment[administrationKey],
       )
-      .filter(Boolean);
+      .filter(dept => dept && this.canApplyDepartment(user, dept));
 
     if (mappedDepartments.length === 0) return;
 
@@ -547,7 +624,7 @@ export class SubscriptionService {
 
     const nextPermissions = { ...(user.departmentPermissions || {}) };
     for (const dept of mappedDepartments) {
-      if (!nextPermissions[dept] || nextPermissions[dept] === "none") {
+      if (nextPermissions[dept] == null && !(dept === Department.FINANCE && nextPermissions.financial != null)) {
         nextPermissions[dept] = true;
       }
     }
@@ -565,7 +642,7 @@ export class SubscriptionService {
       .where("subscription.status = :status", {
         status: SubscriptionStatus.ACTIVE,
       })
-      .andWhere("subscription.endDate < :now", { now })
+      .andWhere("subscription.endDate <= :now", { now })
       .andWhere("subscription.noExpiry = false")
       .getMany();
 
@@ -656,11 +733,8 @@ export class SubscriptionService {
     }
 
     const subscription = await this.subscriptionRepository.findOne({
-      where: {
-        userId: targetUserId,
-        status: SubscriptionStatus.ACTIVE,
-      },
-      order: { endDate: "DESC" },
+      where: this.activeWhere(targetUserId),
+      order: { noExpiry: "DESC", endDate: "DESC" },
     });
 
     if (!subscription) {

@@ -52,6 +52,12 @@ export class ManagementPackage {
   @Column({ type: "json", default: [] })
   services: string[]; // List of services (e.g., "Maintenance", "Security")
 
+  @Column({ default: false })
+  isFree: boolean;
+
+  @Column({ type: "integer", nullable: true })
+  durationDays?: number | null;
+
   @Column({ default: true })
   isActive: boolean;
 

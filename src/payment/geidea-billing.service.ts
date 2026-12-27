@@ -18,6 +18,7 @@ export class GeideaBillingService {
   constructor(private readonly subscriptions: SubscriptionService) {}
 
   async prepare(params: { subscriptionId?: string; walletTopupAmount?: number }, user: { id: string }, manager: EntityManager): Promise<Invoice> {
+    if (params.walletTopupAmount !== undefined) throw new BadRequestException('Direct payment only; platform top-ups are disabled');
     if (params.subscriptionId) {
       const subscription = await manager.findOne(Subscription, {
         where: { id: params.subscriptionId }, lock: { mode: 'pessimistic_write' },
@@ -40,16 +41,21 @@ export class GeideaBillingService {
         status: InvoiceStatus.UNPAID, description: 'دفع الاشتراك عبر جيديا',
       });
     }
-    const amount = params.walletTopupAmount;
-    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 1 || amount > 10000
-      || Math.abs(amount * 100 - Math.round(amount * 100)) > 0.000001) {
-      throw new BadRequestException('Invalid top-up amount; use 1–10000 SAR with at most two decimal places');
+    throw new BadRequestException('Direct payment only; platform top-ups are disabled');
+  }
+
+  async payableSubscription(invoice: Invoice, manager: EntityManager, lock = false): Promise<Subscription> {
+    if (!invoice.referenceId) throw new BadRequestException('Missing subscription reference');
+    if (!Number.isFinite(Number(invoice.total)) || Number(invoice.total) <= 0) {
+      throw new BadRequestException('Invalid subscription amount');
     }
-    return manager.save(Invoice, {
-      userId: user.id, amount, total: amount, tax: 0, serviceFee: 0,
-      referenceType: GEIDEA_TOPUP, referenceId: user.id,
-      status: InvoiceStatus.UNPAID, description: 'شحن المحفظة عبر جيديا',
+    const subscription = await manager.findOne(Subscription, {
+      where: { id: invoice.referenceId }, lock: lock ? { mode: 'pessimistic_write' } : undefined,
     });
+    if (!subscription || subscription.userId !== invoice.userId) throw new BadRequestException('Invalid subscription owner');
+    if (Number(subscription.amount) !== Number(invoice.total)) throw new BadRequestException('Subscription amount does not match');
+    if (subscription.status !== SubscriptionStatus.PENDING) throw new BadRequestException('Subscription is no longer payable');
+    return subscription;
   }
 
   async fulfillInvoice(invoice: Invoice, orderId: string, manager: EntityManager): Promise<void> {
@@ -65,12 +71,7 @@ export class GeideaBillingService {
       return;
     }
     if (invoice.referenceType === GEIDEA_SUBSCRIPTION) {
-      const subscription = await manager.findOne(Subscription, {
-        where: { id: invoice.referenceId }, lock: { mode: 'pessimistic_write' },
-      });
-      if (!subscription || subscription.userId !== invoice.userId) throw new BadRequestException('Invalid subscription owner');
-      if (Number(subscription.amount) !== Number(invoice.total)) throw new BadRequestException('Subscription amount does not match');
-      if (subscription.status !== SubscriptionStatus.PENDING) throw new BadRequestException('Subscription is no longer payable');
+      const subscription = await this.payableSubscription(invoice, manager, true);
       await this.subscriptions.activateVerifiedPayment(subscription.id, invoice.userId, orderId, SubscriptionPaymentMethod.CREDIT_CARD, manager);
     }
     if (invoice.referenceType === PROVIDER_ACTIVATION_INVOICE_REFERENCE_TYPE) {

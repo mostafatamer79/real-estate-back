@@ -2,6 +2,7 @@ import { CanActivate, ExecutionContext, Injectable, ForbiddenException, NotFound
 import { Reflector } from '@nestjs/core';
 import { DEPARTMENTS_KEY } from '../decorators/departments.decorators';
 import { SKIP_DEPARTMENTS_GUARD_KEY } from '../decorators/skip-departments.decorator';
+import { deniedDepartment, isPropertyAccount, roleAllowsWorkspace } from '../../service/department-access';
 import { Role } from '../../user/user-entity';
 import { SettingsService } from '../../settings/settings.service';
 
@@ -38,25 +39,30 @@ export class DepartmentsGuard implements CanActivate {
     // Admin has access to all departments.
     if (user.role === Role.ADMIN) return true;
 
-    // Check if agents have global access
+    const eligibleDepartments = requiredDepartments.filter(
+      department => roleAllowsWorkspace(user.role, department),
+    );
+    if (!eligibleDepartments.length) throw new ForbiddenException('Access denied');
+
+    const permissions = user.departmentPermissions || {};
+    const allowed = eligibleDepartments.filter(department => !deniedDepartment(user, department));
+    if (!allowed.length) throw new ForbiddenException('Access denied');
+
+    // The optional agent allow-list can only narrow the property workspace.
     if (user.role === Role.AGENT) {
       const agentsAllAccessFlag = await this.settingsService.findOne('ui_show_agents_all_departments_access');
       if (agentsAllAccessFlag?.value === 'true') {
         const allowedDeptsSetting = await this.settingsService.findOne('txt_agents_accessible_departments');
         if (allowedDeptsSetting?.value) {
           const allowedDepts = allowedDeptsSetting.value.split(',').map((d: string) => d.trim()).filter(Boolean);
-          if (requiredDepartments.some((d) => allowedDepts.includes(d))) {
-            return true;
-          }
-        } else {
-          return true;
+          if (!allowed.some((d) => allowedDepts.includes(d))) throw new ForbiddenException('Access denied');
         }
       }
     }
 
     // Module availability enforcement (backend-side).
     // If a module is disabled, treat it as not found. If it's "soon", forbid access.
-    for (const department of requiredDepartments) {
+    for (const department of allowed) {
       const flag = await this.settingsService.findOne(`module_${department}`);
       const status = flag?.value || 'enabled';
       if (status === 'disabled') {
@@ -69,9 +75,11 @@ export class DepartmentsGuard implements CanActivate {
     }
 
     const userDepartments = Array.isArray(user.departments) ? user.departments : [];
-    const departmentPermissions = user.departmentPermissions || {};
+    if (isPropertyAccount(user.role)) return true;
+    const departmentPermissions = permissions;
 
-    const hasAccess = requiredDepartments.some((department) =>
+    const hasAccess = allowed.some((department) =>
+      user.role === department || user.role === department + '_admin' ||
       userDepartments.includes(department) ||
       departmentPermissions[department] === true ||
       departmentPermissions[department] === 'manage' ||

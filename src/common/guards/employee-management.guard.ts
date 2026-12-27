@@ -10,6 +10,8 @@ export class EmployeeManagementGuard implements CanActivate {
 
     if (user.role === Role.ADMIN) return true;
 
+    if (user.role !== Role.MANGER && user.role !== Role.EMPLOYEE) return false;
+
     const perms = user.departmentPermissions || {};
     const depts = Array.isArray(user.departments) ? user.departments : [];
     const p = perms.employees;

@@ -11,7 +11,7 @@ import { Invoice, InvoiceStatus } from '../financial/entities/invoice.entity';
 import { Booking, BookingStatus } from '../booking/entities/booking.entity';
 import { ServiceRequest, PaidStatus } from '../service/service-request.entity';
 import { CreateGeideaSessionDto, GEIDEA_GUID } from './geidea.dto';
-import { GeideaBillingService } from './geidea-billing.service';
+import { GeideaBillingService, GEIDEA_SUBSCRIPTION } from './geidea-billing.service';
 import { invoiceServiceRequest } from '../financial/invoice-service-request';
 import { preparePaidAdCampaign, publishPaidAd } from '../marketing/publish-paid-ad';
 import { User } from '../user/user-entity';
@@ -116,6 +116,7 @@ export class GeideaService {
 
   async createSession(params: CreateGeideaSessionDto, currentUser?: PaymentUser) {
     const user = this.authenticate(currentUser);
+    if (params.walletTopupAmount !== undefined) throw new BadRequestException('Direct payment only; platform top-ups are disabled');
     if (this.config.get<string>('GEIDEA_ENABLED') !== 'true') {
       throw new ServiceUnavailableException('Geidea checkout is not enabled');
     }
@@ -135,11 +136,15 @@ export class GeideaService {
       : await this.bookings.findOne({ where: { id } });
     if (!item) throw new NotFoundException('Payment item not found');
     this.checkOwner(item, user);
+    if (invoiceId && (item as Invoice).referenceType === 'GeideaWalletTopup') throw new BadRequestException('Direct payment only; platform top-ups are disabled');
     const payable = invoiceId
       ? item.status === InvoiceStatus.UNPAID
       : [BookingStatus.PENDING, BookingStatus.ACCEPTED].includes(item.status as BookingStatus);
     if (!payable) throw new BadRequestException('Item is not payable');
     if (invoiceId) {
+      if (!prepared && (item as Invoice).referenceType === GEIDEA_SUBSCRIPTION) {
+        await this.billing.payableSubscription(item as Invoice, this.dataSource.manager);
+      }
       await invoiceServiceRequest(this.dataSource.manager, item as Invoice, false);
       await preparePaidAdCampaign(this.dataSource.manager, item as Invoice, false);
       await prepareProviderActivationInvoice(this.dataSource.manager, item as Invoice, false);

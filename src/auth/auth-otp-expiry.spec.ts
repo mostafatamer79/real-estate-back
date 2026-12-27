@@ -19,8 +19,8 @@ function setup(verified = false) {
   const users = {
     findOneByEmail: jest.fn().mockResolvedValue(user),
     findOneByPhone: jest.fn(),
-    updateUser: jest.fn().mockResolvedValue(user),
-    createUserByemail: jest.fn(),
+    renewLoginOtp: jest.fn((member: User, otp: string, expireOtp: Date) => Object.assign(member, { otp, expireOtp })),
+    createUserByemail: jest.fn<void, [{ expiredOtp: Date }, string]>(),
   };
   const mail = { sendOtp: jest.fn().mockResolvedValue(undefined) };
   const service = new AuthService(

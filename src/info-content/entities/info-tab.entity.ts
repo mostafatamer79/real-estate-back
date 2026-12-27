@@ -17,6 +17,9 @@ export class InfoTab {
   @Column({ type: 'int', default: 0 })
   sortOrder: number;
 
+  @Column({ type: 'boolean', default: true })
+  isVisible: boolean;
+
   @CreateDateColumn()
   createdAt: Date;
 

@@ -1,3 +1,4 @@
+import { MyEmployeeDto } from "./my-employee.dto";
 import { Roles } from '../common/decorators/roles.decorators';
 // src/user/user.controller.ts
 import { Controller, Get, Put, Patch, Post, Delete, Body, Param, UseGuards, Request, UseInterceptors, UploadedFile, BadRequestException } from '@nestjs/common';
@@ -35,6 +36,17 @@ export class UserController {
     @UseGuards(EmployeeManagementGuard)
     async create(@Body() createUserDto: any) { // Using any temporarily, should use CreateUserDto but ensure it's imported
         return this.userService.createUser(createUserDto);
+    }
+
+    @Get('my-employees')
+    @SkipSubscriptionGuard()
+    myEmployees(@Request() req) {
+        return this.userService.myEmployees(req.user.id);
+    }
+
+    @Post('my-employees')
+    createMyEmployee(@Request() req, @Body() input: MyEmployeeDto) {
+        return this.userService.createMyEmployee(req.user.id, input);
     }
 
     @Get('profile')

@@ -1,3 +1,6 @@
+import { loginOtp, signupOtp } from "./login-otp";
+import { deniedDepartment, isServiceCustomer, roleAllowsWorkspace } from "../service/department-access";
+import { MyEmployeeDto } from "./my-employee.dto";
 import {
   Notification,
   NotificationType,
@@ -39,6 +42,20 @@ import {
   Subscription,
   SubscriptionStatus,
 } from "../subscription/subscription.entity";
+
+// Fixed roles have the same scope whether assigned by an admin, a license
+// review or a profile change. Never carry unrelated grants into a new role.
+function normalizeRoleDepartments(user: User) {
+  const fixed = isServiceCustomer(user.role) ||
+    [Role.LEGAL, Role.LEGAL_ADMIN, Role.MARKETING, Role.MARKETING_ADMIN].includes(user.role);
+  if (!fixed) return;
+  user.departmentPermissions = Object.fromEntries(
+    Object.entries(user.departmentPermissions || {}).filter(([key]) =>
+      roleAllowsWorkspace(user.role, key === "financial" ? "finance" : key)),
+  );
+  user.departments = Object.values(Department).filter(dept =>
+    roleAllowsWorkspace(user.role, dept) && !deniedDepartment(user, dept));
+}
 
 @Injectable()
 export class UserService {
@@ -127,6 +144,36 @@ export class UserService {
     return { activeSubscriptions: activeSubscriptions.length, seatLimit };
   }
 
+  async myEmployees(parentId: string) {
+    if (!parentId) throw new BadRequestException("Missing account");
+    const employees = await this.userRepository.find({
+      where: { parentId, role: Role.EMPLOYEE },
+      select: ["id", "firstName", "lastName", "phone", "email", "role", "lastSeen"],
+      order: { createAt: "DESC" },
+    });
+    return employees.map(employee => ({
+      ...employee,
+      isOnline: !!employee.lastSeen && Date.now() - new Date(employee.lastSeen).getTime() < 300000,
+    }));
+  }
+
+  async createMyEmployee(parentId: string, input: MyEmployeeDto) {
+    if (!parentId) throw new BadRequestException("Missing account");
+    const employee = await this.createUser({
+      parentId,
+      role: Role.EMPLOYEE,
+      firstName: input.firstName.trim(),
+      lastName: input.lastName.trim(),
+      phone: input.phone,
+      nationalId: input.nationalId,
+      financialAgreementType: input.financialAgreementType,
+      financialAgreementValue: input.financialAgreementValue,
+      departments: [],
+      departmentPermissions: {},
+    });
+    return { id: employee.id };
+  }
+
   public async findAll(): Promise<any[]> {
     const users = await this.userRepository.find({
       order: { createAt: "DESC" },
@@ -161,28 +208,25 @@ export class UserService {
     return await this.userRepository.findOne({ where: { nationalId } });
   }
 
-  public async createUserByphone(
-    createUserDto: CreateUserDto,
-    otp: string,
-  ): Promise<User> {
-    const existingUser = await this.findOneByPhone(createUserDto.phone);
-
-    if (existingUser) {
-      existingUser.isActive = false;
-      existingUser.otp = otp;
-      existingUser.expireOtp = createUserDto.expiredOtp;
-      await this.updateUser(existingUser);
-      return existingUser;
-    }
-    const newUser = this.userRepository.create({
-      ...createUserDto,
-      nafathVerifiedAt: null,
-      providerProfile: null,
-      expireOtp: createUserDto.expiredOtp,
-      otp,
-    });
-    return await this.userRepository.save(newUser);
+  public async renewLoginOtp(user: User, code: string, expireOtp: Date) {
+    const otp = loginOtp(user, code);
+    const where = user.isActive
+      ? { id: user.id, isActive: true }
+      : { id: user.id, isActive: false, otp: user.otp! };
+    const result = await this.userRepository.update(where, { otp, expireOtp });
+    if (result.affected !== 1) throw new ConflictException("Login challenge changed");
+    return Object.assign(user, { otp, expireOtp });
   }
+
+  public async consumeLoginOtp(user: User): Promise<boolean> {
+    if (!user.otp || !user.expireOtp) return false;
+    const result = await this.userRepository.update(
+      { id: user.id, isActive: user.isActive, otp: user.otp, expireOtp: user.expireOtp },
+      { otp: null, expireOtp: null, isActive: true },
+    );
+    return result.affected === 1;
+  }
+
   public async createUserByemail(
     createUserDto: CreateUserDto,
     otp: string,
@@ -195,11 +239,7 @@ export class UserService {
     const existingUser = await this.findOneByEmail(createUserDto.email);
 
     if (existingUser) {
-      existingUser.isActive = false;
-      existingUser.otp = otp;
-      existingUser.expireOtp = createUserDto.expiredOtp;
-      await this.updateUser(existingUser);
-      return existingUser;
+      return this.renewLoginOtp(existingUser, otp, createUserDto.expiredOtp);
     }
 
     const newUser = this.userRepository.create({
@@ -207,13 +247,13 @@ export class UserService {
       nafathVerifiedAt: null,
       providerProfile: null,
       expireOtp: createUserDto.expiredOtp,
-      otp,
+      otp: signupOtp(otp),
     });
 
     return await this.userRepository.save(newUser);
   }
 
-  public async createUser(createUserDto: CreateUserDto): Promise<User> {
+  public async createUser(createUserDto: Omit<CreateUserDto, "expiredOtp" | "email"> & { email?: string }): Promise<User> {
     if (
       createUserDto.hasFreeTrial !== undefined &&
       typeof createUserDto.hasFreeTrial !== "boolean"
@@ -311,6 +351,8 @@ export class UserService {
       const deptMap: Record<string, Department> = {
         marketing: Department.MARKETING,
         properties: Department.PROPERTIES,
+        offers: Department.OFFERS,
+        orders: Department.ORDERS,
         financial: Department.FINANCE,
         finance: Department.FINANCE,
         legal: Department.LEGAL,
@@ -350,7 +392,7 @@ export class UserService {
       parentId: createUserDto.parentId,
       departments,
     });
-
+    normalizeRoleDepartments(newUser);
     return await this.userRepository.save(newUser);
   }
   public async findOne(id: string): Promise<User | null> {
@@ -583,14 +625,28 @@ export class UserService {
       );
     }
 
+    const brokerType = updateUserDto.brokerType ?? user.brokerType;
+    const registration = updateUserDto.commercialRegistrationNumber === undefined
+      ? user.commercialRegistrationNumber
+      : updateUserDto.commercialRegistrationNumber;
+    if (brokerType === "office" &&
+        (updateUserDto.brokerType !== undefined || updateUserDto.commercialRegistrationNumber !== undefined) &&
+        !registration?.trim()) {
+      throw new BadRequestException("Company brokers require a commercial registration number");
+    }
+
     // Resubmitting unchanged profile data must not revoke a reviewed license.
     const evidenceChanged = [
       "falLicenseNumber",
       "agentLicenseNumber",
       "licenseDocument",
       "falLicenseExpiry",
+      "licenseIssueDate",
+      "commercialRegistrationNumber",
+      "brokerType",
     ].some((key) => {
       if (updateUserDto[key] === undefined) return false;
+      if (key === "brokerType" && !user.brokerType && updateUserDto.brokerType === "individual") return false;
       const oldValue =
         user[key] instanceof Date
           ? user[key].toISOString().slice(0, 10)
@@ -610,9 +666,18 @@ export class UserService {
         updateUserDto.licenseVerificationStatus;
     }
 
+    const roleChanged = updateUserDto.role && updateUserDto.role !== user.role;
+    if (roleChanged) {
+      user.departments = [];
+      user.departmentPermissions = {};
+    }
     Object.assign(user, updateUserDto);
     if (typeof updateUserDto.isActive === "boolean") {
       user.isActive = updateUserDto.isActive;
+      if (!user.isActive) {
+        user.otp = null;
+        user.expireOtp = null;
+      }
     }
     if (!user.phone && !user.email) {
       throw new BadRequestException("User must have phone or email");
@@ -652,12 +717,15 @@ export class UserService {
             },
           );
           updateUserDto.departmentPermissions = nextPerms;
+          user.departmentPermissions = nextPerms;
         }
       }
 
       const deptMap: Record<string, Department> = {
         marketing: Department.MARKETING,
         properties: Department.PROPERTIES,
+        offers: Department.OFFERS,
+        orders: Department.ORDERS,
         financial: Department.FINANCE,
         finance: Department.FINANCE,
         legal: Department.LEGAL,
@@ -671,11 +739,8 @@ export class UserService {
       user.departments = derivedDepts;
     }
 
-    if (
-      updateUserDto.role === Role.EMPLOYEE &&
-      (!user.departments || user.departments.length === 0)
-    ) {
-      // Acceptable for employee to have no departments
+    if (roleChanged || updateUserDto.departments || updateUserDto.departmentPermissions) {
+      normalizeRoleDepartments(user);
     }
 
     return await this.userRepository.save(user);
@@ -696,6 +761,9 @@ export class UserService {
       );
     }
 
+    if (user.brokerType === "office" && !user.commercialRegistrationNumber?.trim()) {
+      throw new BadRequestException("Company brokers require a commercial registration number");
+    }
     const licenseNumber =
       application.falLicenseNumber?.trim() ||
       application.agentLicenseNumber?.trim();
@@ -709,14 +777,8 @@ export class UserService {
     // access, so the existing low-privilege role remains in force until
     // an administrator completes the review.
     user.requestedRole = application.requestedRole;
-    user.falLicenseNumber =
-      application.falLicenseNumber?.trim() ||
-      user.falLicenseNumber ||
-      licenseNumber;
-    user.agentLicenseNumber =
-      application.agentLicenseNumber?.trim() ||
-      user.agentLicenseNumber ||
-      licenseNumber;
+    user.falLicenseNumber = licenseNumber;
+    user.agentLicenseNumber = licenseNumber;
     user.agentVerificationStatus = VerifyStatus.PENDING;
 
     return await this.userRepository.save(user);
@@ -801,10 +863,14 @@ export class UserService {
       );
     }
 
+    if (status === VerifyStatus.VERIFIED && user.brokerType === "office" &&
+        !user.commercialRegistrationNumber?.trim()) {
+      throw new BadRequestException("Company brokers require a commercial registration number");
+    }
     if (
       status === VerifyStatus.VERIFIED &&
       (!user.licenseDocument ||
-        !(user.falLicenseNumber || user.agentLicenseNumber))
+        !(user.falLicenseNumber?.trim() || user.agentLicenseNumber?.trim()))
     ) {
       throw new BadRequestException(
         "A license number and document are required for approval",
@@ -822,6 +888,7 @@ export class UserService {
       // A single save writes both fields together, preventing a verified
       // application from being left with the old low-privilege role.
       user.role = user.requestedRole;
+      normalizeRoleDepartments(user);
       user.requestedRole = null;
     }
 
@@ -860,13 +927,7 @@ export class UserService {
   }
 
   public async updateRole(userId: string, role: Role): Promise<User> {
-    const user = await this.findOne(userId);
-    if (!user) {
-      throw new NotFoundException("User not found");
-    }
-    user.role = role;
-    user.updateAt = new Date();
-    return await this.userRepository.save(user);
+    return this.updateUserDetails(userId, { role });
   }
 
   public async updateOnboardingStatus(

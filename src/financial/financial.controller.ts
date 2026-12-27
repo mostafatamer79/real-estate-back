@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Delete, Body, UseGuards, Request, Param, Query, ParseUUIDPipe, Res } from '@nestjs/common';
+import { BadRequestException, Controller, Get, Post, Put, Delete, Body, UseGuards, Request, Param, Query, ParseUUIDPipe, Res } from '@nestjs/common';
 import type { Response } from 'express';
 import { FinancialService } from './financial.service';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
@@ -13,6 +13,18 @@ import { SkipSubscriptionGuard } from '../common/decorators/skip-subscription.de
 export class FinancialController {
   constructor(private readonly financialService: FinancialService) {}
 
+  @Get('companies')
+  @Departments('finance')
+  companies(@Request() req) {
+    return this.financialService.listCompanies(req.user);
+  }
+
+  @Get('companies/:id')
+  @Departments('finance')
+  company(@Request() req, @Param('id', ParseUUIDPipe) id: string) {
+    return this.financialService.companyOverview(req.user, id);
+  }
+
   @Post('transaction')
   @Departments('finance')
   create(@Body() createDto: CreateTransactionDto, @Request() req) {
@@ -26,8 +38,8 @@ export class FinancialController {
   }
 
   @Post('withdraw')
-  async requestWithdrawal(@Request() req, @Body() body: { amount: number }) {
-    return this.financialService.requestWithdrawal(req.user.userId, body.amount);
+  async requestWithdrawal() {
+    throw new BadRequestException('Direct payment only; withdrawals are disabled');
   }
 
   @Get('dashboard')
@@ -118,10 +130,11 @@ export class FinancialController {
 
   @Post('invoices/user/:userId')
   @Departments('finance')
-  async createUserInvoice(
+  async createUserInvoice(@Request() req,
     @Param('userId', ParseUUIDPipe) userId: string,
     @Body() body: { amount: number; referenceType?: string; referenceId?: string; description?: string; documentUrl?: string },
   ) {
+    await this.financialService.assertUserAccess(req.user, userId);
     return this.financialService.createInvoice(userId, body);
   }
 
@@ -138,7 +151,8 @@ export class FinancialController {
 
   @Get('invoices/user/:userId')
   @Departments('finance')
-  async getUserInvoices(@Param('userId', ParseUUIDPipe) userId: string) {
+  async getUserInvoices(@Request() req, @Param('userId', ParseUUIDPipe) userId: string) {
+    await this.financialService.assertUserAccess(req.user, userId);
     return this.financialService.getUserInvoices(userId);
   }
 
@@ -166,7 +180,8 @@ export class FinancialController {
 
   @Get('commissions/user/:userId')
   @Departments('finance')
-  async getUserCommissions(@Param('userId', ParseUUIDPipe) userId: string) {
+  async getUserCommissions(@Request() req, @Param('userId', ParseUUIDPipe) userId: string) {
+    await this.financialService.assertUserAccess(req.user, userId);
     return this.financialService.getUserCommissions(userId);
   }
 
@@ -182,8 +197,8 @@ export class FinancialController {
 
   @Delete('commissions/:id')
   @Departments('finance')
-  async deleteCommission(@Param('id', ParseUUIDPipe) id: string) {
-    await this.financialService.deleteCommissionForAdmin(id);
+  async deleteCommission(@Request() req, @Param('id', ParseUUIDPipe) id: string) {
+    await this.financialService.deleteCommissionForAdmin(id, req.user);
     return { success: true };
   }
 
@@ -200,31 +215,33 @@ export class FinancialController {
 
   @Get('files/user/:userId')
   @Departments('finance')
-  async getUserFiles(@Param('userId', ParseUUIDPipe) userId: string) {
+  async getUserFiles(@Request() req, @Param('userId', ParseUUIDPipe) userId: string) {
+    await this.financialService.assertUserAccess(req.user, userId);
     return this.financialService.getUserFiles(userId);
   }
 
   @Put('files/invoice/:id')
   @Departments('finance')
-  async updateInvoiceDocument(
+  async updateInvoiceDocument(@Request() req,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() body: { documentUrl?: string | null },
   ) {
-    return this.financialService.updateInvoice(id, { documentUrl: body.documentUrl || null });
+    return this.financialService.updateInvoice(id, { documentUrl: body.documentUrl || null }, req.user);
   }
 
   @Delete('files/commission/:id/attachments')
   @Departments('finance')
-  async removeCommissionAttachment(
+  async removeCommissionAttachment(@Request() req,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() body: { url: string },
   ) {
-    return this.financialService.removeCommissionAttachment(id, body.url);
+    return this.financialService.removeCommissionAttachment(req.user, id, body.url);
   }
 
   @Get('wallet/user/:userId')
   @Departments('finance')
-  async getUserWallet(@Param('userId', ParseUUIDPipe) userId: string) {
+  async getUserWallet(@Request() req, @Param('userId', ParseUUIDPipe) userId: string) {
+    await this.financialService.assertUserAccess(req.user, userId);
     const balance = await this.financialService.getUserBalance(userId);
     const transactions = await this.financialService.getUserTransactions(userId);
     return { balance, transactions };
@@ -239,13 +256,7 @@ export class FinancialController {
   }
 
   @Post('invoices/:id/pay')
-  async payInvoice(
-    @Request() req,
-    @Param('id') id: string,
-    @Body() body: { paymentMethod: string },
-  ) {
-    // Basic mapping of string to enum for now
-    const method = body.paymentMethod === 'balance' ? 'wallet' : body.paymentMethod;
-    return this.financialService.payInvoice(req.user.userId, id, method as any);
+  async payInvoice() {
+    throw new BadRequestException('Pay invoices directly through the payment gateway');
   }
 }

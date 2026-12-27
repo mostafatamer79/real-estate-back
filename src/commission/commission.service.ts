@@ -1,4 +1,4 @@
-// src/commission/commission.service.ts
+import { isPropertyAccount } from "../service/department-access";
 import {
   Injectable,
   NotFoundException,
@@ -69,7 +69,7 @@ export class CommissionService {
       .orderBy("commission.createdAt", "DESC");
 
     // Apply user-specific filters
-    if (user.role === Role.AGENT) {
+    if (isPropertyAccount(user.role)) {
       query = query.where("commission.creatorId = :userId", {
         userId: user.id,
       });
@@ -151,7 +151,7 @@ export class CommissionService {
     // Only creator can update draft commissions
     if (
       commission.status !== CommissionStatus.DRAFT &&
-      user.role === Role.AGENT
+      isPropertyAccount(user.role)
     ) {
       throw new ForbiddenException("Only draft commissions can be updated");
     }
@@ -299,21 +299,21 @@ export class CommissionService {
         "SUM(commission.commissionAmount) as estimatedAmount",
       ]);
 
-    if (user.role === Role.AGENT) {
+    if (isPropertyAccount(user.role)) {
       query.where("commission.creatorId = :userId", { userId: user.id });
     }
 
     const stats = await query.groupBy("commission.status").getRawMany();
 
     const total = await this.commissionRepository.count({
-      where: user.role === Role.AGENT ? { creatorId: user.id } : {},
+      where: isPropertyAccount(user.role) ? { creatorId: user.id } : {},
     });
 
     const totalCommission = await this.commissionRepository
       .createQueryBuilder("commission")
       .select("SUM(commission.finalCommissionAmount)", "total")
       .where(
-        user.role === Role.AGENT ? "commission.creatorId = :userId" : "1=1",
+        isPropertyAccount(user.role) ? "commission.creatorId = :userId" : "1=1",
         { userId: user.id },
       )
       .andWhere("commission.status = :status", {

@@ -44,6 +44,10 @@ export class FinancialTransaction {
   @Column({ nullable: true })
   fromUserId: string;
 
+  // Manual bookkeeping entries have no wallet counterparty.
+  @Column({ type: 'uuid', nullable: true })
+  workspaceUserId?: string;
+
   @ManyToOne(() => User, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'fromUserId' })
   fromUser: User;

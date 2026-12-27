@@ -1,5 +1,17 @@
+export const IP_KEY = 'intellectual-property';
+export const IP_TAB = { key: IP_KEY, titleAr: 'سياسة الملكية الفكرية', titleEn: 'Intellectual property policy', sortOrder: 15 };
+export const IP_BLOCK = {
+  tabKey: IP_KEY,
+  labelAr: "المادة الأولى – حقوق الملكية الفكرية",
+  labelEn: "Article 1 – Intellectual property rights",
+  textAr: "عند مشاركة نص أو صورة أو مخطط أو تسجيل صوتي أو مقطع فيديو عبر المنصة، ألتزم بما يلي.\n1. أملك حقوق المحتوى الذي أشاركه، أو حصلت على إذن يتيح لي نشره ومنح المنصة الترخيص الوارد أدناه.\n2. أحترم حقوق الآخرين، فلا أستخدم صور عقاراتهم أو مخططاتهم أو نصوص إعلاناتهم أو علاماتهم التجارية دون حق.\n3. لا أنشر بيانات شخصية تخص غيري، مثل أرقام الهواتف أو صور وثائق الهوية، دون موافقة أصحابها أو مسوّغ نظامي.\n4. لا أنشر محتوى مسيئًا أو مضللًا أو ينطوي على تشهير أو تهديد أو تمييز.\n5. أمنح منصة الوساطة الرقمية ترخيصًا غير حصري ودون مقابل لحفظ المحتوى وتنسيقه وعرضه ونشره بالقدر اللازم لتقديم الخدمة التي طلبتها.\n6. لا أنسخ محتوى المنصة أو مستخدميها ولا أعيد نشره أو توزيعه دون إذن صاحب الحق، إلا فيما تسمح به الأنظمة.\n7. أقرّ بأن المنصة تملك حقوق المحتوى الأصلي الذي تنتجه بنفسها، مع مراعاة حقوق الغير وأي اتفاق مكتوب. وأحتفظ بحقوقي في المحتوى الذي أرفعه ضمن حدود الترخيص أعلاه.\nللإبلاغ عن انتهاك، اختر «شكوى» في مركز خدمة العملاء، وأرفق في رسالتك رابط المحتوى ووصف الحق محل الشكوى.",
+  textEn: "When sharing text, images, plans, audio or video through the platform, I agree to the following.\n1. I own the rights to the content I share or have permission to publish it and grant the license below.\n2. I respect the rights of others and will not use their property photos, plans, listing descriptions or trademarks without authorization.\n3. I will not publish another person’s personal data, such as a phone number or an identity document, without consent or a lawful basis.\n4. I will not publish abusive, misleading, defamatory, threatening or discriminatory material.\n5. I grant Digital Brokerage a non-exclusive, royalty-free license to store, format, display and publish my content as needed to provide the service I request.\n6. I will not copy, republish or distribute material from the platform or its users without the rights holder’s permission, except as permitted by law.\n7. I acknowledge that the platform owns the rights to original content it produces, subject to third-party rights and any written agreement. I retain my rights to the content I upload, subject to the license above.\nTo report an infringement, select Complaint in the Customer Service Center and include a link to the material and a description of the right involved.",
+  sortOrder: 10,
+};
+
 export const DEFAULT_INFO_TABS = [
   { key: 'terms_short', titleAr: 'ملخص الشروط والأحكام', titleEn: 'Terms Summary', sortOrder: 10 },
+  IP_TAB,
   { key: 'usage', titleAr: 'ملخص سياسة الاستخدام', titleEn: 'Usage Summary', sortOrder: 20 },
   { key: 'terms', titleAr: 'الشروط والأحكام (المفصلة)', titleEn: 'Detailed Terms', sortOrder: 30 },
   { key: 'privacy', titleAr: 'سياسة الخصوصية (المفصلة)', titleEn: 'Detailed Privacy Policy', sortOrder: 40 },
@@ -19,20 +31,14 @@ export const DEFAULT_INFO_BLOCKS = [
   },
   {
     tabKey: 'terms_short',
-    labelAr: 'الملكية الفكرية',
-    labelEn: 'Intellectual Property',
-    textAr: 'جميع المحتويات والعلامات التجارية والبيانات الموجودة على المنصة مملوكة لنا أو مرخصة للاستخدام.',
-    textEn: 'All content, trademarks, and data on the platform are owned by us or licensed for use.',
-    sortOrder: 20
-  },
-  {
-    tabKey: 'terms_short',
     labelAr: 'التزامات المستخدم',
     labelEn: 'User Obligations',
     textAr: 'يجب على المستخدم تقديم معلومات دقيقة وصحيحة عند التسجيل أو إضافة العقارات.',
     textEn: 'The user must provide accurate and correct information when registering or adding properties.',
     sortOrder: 30
   },
+
+  IP_BLOCK,
 
   // --- USAGE ---
   {

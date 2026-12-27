@@ -1,15 +1,18 @@
-import { IsString, IsNotEmpty, IsEmail, IsOptional } from 'class-validator';
+import { IsString, Matches, MaxLength, IsEmail, IsOptional } from 'class-validator';
 
 export class CreateOpinionDto {
   @IsString()
-  @IsNotEmpty()
+  @Matches(/\S/)
+  @MaxLength(255)
   name: string;
 
   @IsEmail()
   @IsOptional()
+  @MaxLength(255)
   email?: string;
 
   @IsString()
-  @IsNotEmpty()
+  @Matches(/\S/)
+  @MaxLength(5000)
   message: string;
 }

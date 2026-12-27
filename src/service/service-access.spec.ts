@@ -42,6 +42,13 @@ describe("department request read boundaries", () => {
       ),
     ).rejects.toThrow();
   });
+  it.each([Role.AGENT, Role.BROKER, Role.OWNER])("limits %s to its own service purchases", async role => {
+    const { service, query } = setup();
+    const user = { id: "client", role, departments: ["marketing"] } as never;
+    await service.findAll(user, 1, 10, false, "marketing", undefined, true);
+    expect(query.andWhere).toHaveBeenCalledWith("service.userId = :userId", { userId: "client" });
+    await expect(service.findByDepartment("marketing", user)).rejects.toThrow("access");
+  });
   it("retains owner scoping when a provider selects a department", async () => {
     const { service, query } = setup();
     await service.findAll(
@@ -123,7 +130,7 @@ describe("consistent department helper use in lists", () => {
 });
 
 describe("request ownership is independent of customer account role", () => {
-  it.each([Role.OWNER, Role.BROKER, Role.USER, Role.VIEWER])(
+  it.each([Role.AGENT, Role.OWNER, Role.BROKER, Role.USER, Role.VIEWER])(
     "lets role %s read its own request",
     async (role) => {
       const request = {

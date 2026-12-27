@@ -37,6 +37,12 @@ export class ManagementPackageController {
     return this.packageService.findOne(id);
   }
 
+  @Patch('make-all-free')
+  @Roles([Role.ADMIN])
+  makeAllFree() {
+    return this.packageService.makeAllFree();
+  }
+
   @Patch(':id')
   @Roles([Role.ADMIN])
   update(@Param('id') id: string, @Body() updateDto: UpdateManagementPackageDto) {

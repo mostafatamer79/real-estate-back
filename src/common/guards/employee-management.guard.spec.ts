@@ -39,3 +39,10 @@ describe("employee administration action permissions", () => {
       false,
     ));
 });
+
+it.each(["agent", "broker", "owner", "user", "viewer", "marketing", "legal"])("keeps the global user directory separate for %s", role => {
+  const guard = new EmployeeManagementGuard();
+  const user = {role, departments:["employees"], departmentPermissions:{employees:true}};
+  const ctx = {switchToHttp: () => ({getRequest: () => ({user, method:"GET"})})} as ExecutionContext;
+  expect(guard.canActivate(ctx)).toBe(false);
+});

@@ -49,3 +49,13 @@ describe("commission draft submission", () => {
     expect(repository.save).not.toHaveBeenCalled();
   });
 });
+
+it.each([Role.BROKER, Role.OWNER])("limits %s financial workspace commissions to their creator", async role => {
+  const query = {
+    leftJoinAndSelect: jest.fn().mockReturnThis(), orderBy: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(), getMany: jest.fn().mockResolvedValue([]),
+  };
+  const service = new CommissionService({createQueryBuilder: () => query} as never, {} as never);
+  await service.findAll({role, id:"client"} as never);
+  expect(query.where).toHaveBeenCalledWith("commission.creatorId = :userId", {userId:"client"});
+});

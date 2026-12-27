@@ -1,3 +1,4 @@
+import { SkipSubscriptionGuard } from '../common/decorators/skip-subscription.decorator';
 import { Body, Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
 import { Public } from '../common/decorators/public.decorator';
 import { Roles } from '../common/decorators/roles.decorators';
@@ -7,6 +8,7 @@ import { CreateInfoTabDto } from './dto/create-info-tab.dto';
 import { UpdateInfoTabDto } from './dto/update-info-tab.dto';
 import { CreateInfoBlockDto } from './dto/create-info-block.dto';
 import { UpdateInfoBlockDto } from './dto/update-info-block.dto';
+import { PolicyVisibilityDto } from './dto/policy-visibility.dto';
 import { ReorderDto } from './dto/reorder.dto';
 
 @Controller('info-content')
@@ -14,7 +16,15 @@ export class InfoContentController {
   constructor(private readonly service: InfoContentService) {}
 
   @Public()
+  @SkipSubscriptionGuard()
   @Get()
+  async getPublished() {
+    const data = await this.service.getPublished();
+    return { success: true, data };
+  }
+
+  @Roles([Role.ADMIN])
+  @Get('admin')
   async getAll() {
     const data = await this.service.getAll();
     return { success: true, data };
@@ -25,6 +35,13 @@ export class InfoContentController {
   async resetDefaults() {
     const data = await this.service.resetDefaults();
     return { success: true, data };
+  }
+
+  @Roles([Role.ADMIN])
+  @Patch('visibility')
+  async setVisibility(@Body() dto: PolicyVisibilityDto) {
+    await this.service.setVisibility(dto);
+    return { success: true };
   }
 
   // Tabs

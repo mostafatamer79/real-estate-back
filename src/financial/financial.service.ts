@@ -33,6 +33,8 @@ import { CreateTransactionDto } from "./dto/create-transaction.dto";
 import { Invoice, InvoiceStatus } from "./entities/invoice.entity";
 import { Commission, CommissionStatus } from "../commission/commission.entity";
 import { PaymentMethod } from "./entities/financial-transaction.entity";
+import { IsNull } from "typeorm";
+import { deniedDepartment, isPropertyAccount, departmentAccess } from "../service/department-access";
 import { User } from "../user/user-entity";
 import { Booking, BookingStatus } from "../booking/entities/booking.entity";
 import { ServiceRequest, PaidStatus } from "../service/service-request.entity";
@@ -96,6 +98,49 @@ export class FinancialService {
     return user?.role === "admin";
   }
 
+  private eligibleCompany(account: User) {
+    return !account.parentId && !this.isAdmin(account) &&
+      !deniedDepartment(account, "finance") &&
+      (isPropertyAccount(account.role) || departmentAccess(account, "finance"));
+  }
+
+  async listCompanies(actor: User) {
+    if (!this.isAdmin(actor)) throw new ForbiddenException();
+    const accounts = await this.userRepository.find({
+      where: { parentId: IsNull() },
+      select: ["id", "firstName", "lastName", "role", "departments", "departmentPermissions"],
+      order: { firstName: "ASC", lastName: "ASC" },
+    });
+    return accounts.filter(account => this.eligibleCompany(account))
+      .map(({ id, firstName, lastName }) => ({ id, name: [firstName, lastName].filter(Boolean).join(" ") }));
+  }
+
+  async companyOverview(actor: User, id: string) {
+    if (!this.isAdmin(actor)) throw new ForbiddenException();
+    const account = await this.userRepository.findOne({
+      where: { id },
+      select: ["id", "role", "parentId", "departments", "departmentPermissions"],
+    });
+    if (!account || !this.eligibleCompany(account)) throw new ForbiddenException();
+    const scope = { userId: account.id, role: account.role };
+    const [summary, transactions, invoices] = await Promise.all([
+      this.getDashboardStats(scope), this.findAll(scope), this.getAllInvoices(scope),
+    ]);
+    const { totalSales, totalRentals, totalCommission, totalExpenses, netProfit, invoiceStats } = summary;
+    return {
+      summary: { totalSales, totalRentals, totalCommission, totalExpenses, netProfit, invoiceStats },
+      transactions: transactions.map(({ id, type, description, amount, status, transactionDate }) =>
+        ({ id, type, description, amount, status, transactionDate })),
+      invoices: invoices.map(({ id, description, total, status, createdAt }) =>
+        ({ id, description, amount: total, status, createdAt })),
+    };
+  }
+
+  async assertUserAccess(actor: any, id: string) {
+    if (!this.isAdmin(actor) && !(await this.getScopedUserIds(actor)).includes(id))
+      throw new ForbiddenException();
+  }
+
   private async getScopedUserIds(user: any): Promise<string[]> {
     const userId = user?.userId || user?.id;
     if (!userId) return [];
@@ -119,7 +164,7 @@ export class FinancialService {
       return query;
     }
     query.andWhere(
-      `(${alias}.fromUserId IN (:...scopedIds) OR ${alias}.toUserId IN (:...scopedIds))`,
+      `(${alias}.fromUserId IN (:...scopedIds) OR ${alias}.toUserId IN (:...scopedIds) OR ${alias}.workspaceUserId IN (:...scopedIds))`,
       { scopedIds: ids },
     );
     return query;
@@ -1816,7 +1861,13 @@ export class FinancialService {
         );
       }
     }
+    if ("workspaceUserId" in createDto || "id" in createDto || "fromUser" in createDto || "toUser" in createDto)
+      throw new BadRequestException();
     const transaction = this.transactionRepository.create(createDto);
+    if (user && !this.isAdmin(user) && !transaction.fromUserId && !transaction.toUserId) {
+      transaction.workspaceUserId = user.userId || user.id;
+      if (!transaction.workspaceUserId) throw new ForbiddenException();
+    }
     return this.transactionRepository.save(transaction);
   }
 
@@ -1831,6 +1882,9 @@ export class FinancialService {
     if (!transaction) throw new Error("Transaction not found");
     if (user && !this.isAdmin(user)) {
       const scopedIds = await this.getScopedUserIds(user);
+      if (transaction.workspaceUserId
+        ? !scopedIds.includes(transaction.workspaceUserId)
+        : !transaction.fromUserId && !transaction.toUserId) throw new ForbiddenException();
       if (
         [
           transaction.fromUserId,
@@ -1844,6 +1898,7 @@ export class FinancialService {
         );
       }
     }
+    if ("workspaceUserId" in dto || "id" in dto || "fromUser" in dto || "toUser" in dto) throw new BadRequestException();
     Object.assign(transaction, dto);
     return this.transactionRepository.save(transaction);
   }
@@ -1855,6 +1910,9 @@ export class FinancialService {
     if (!transaction) throw new Error("Transaction not found");
     if (user && !this.isAdmin(user)) {
       const scopedIds = await this.getScopedUserIds(user);
+      if (transaction.workspaceUserId
+        ? !scopedIds.includes(transaction.workspaceUserId)
+        : !transaction.fromUserId && !transaction.toUserId) throw new ForbiddenException();
       if (
         [transaction.fromUserId, transaction.toUserId].some(
           (id) => id && !scopedIds.includes(id),
@@ -2520,6 +2578,7 @@ export class FinancialService {
       where: { id },
     });
     if (!commission) throw new Error("Commission not found");
+    await this.assertUserAccess(user, commission.creatorId);
 
     const previousStatus = commission.status;
 
@@ -2577,15 +2636,17 @@ export class FinancialService {
     return saved;
   }
 
-  async deleteCommissionForAdmin(id: string): Promise<void> {
+  async deleteCommissionForAdmin(id: string, user: any): Promise<void> {
     const commission = await this.commissionRepository.findOne({
       where: { id },
     });
     if (!commission) throw new Error("Commission not found");
+    await this.assertUserAccess(user, commission.creatorId);
     await this.commissionRepository.remove(commission);
   }
 
   async removeCommissionAttachment(
+    user: any,
     id: string,
     url: string,
   ): Promise<Commission> {
@@ -2593,6 +2654,7 @@ export class FinancialService {
       where: { id },
     });
     if (!commission) throw new Error("Commission not found");
+    await this.assertUserAccess(user, commission.creatorId);
     commission.attachments = (commission.attachments || []).filter(
       (item) => item !== url,
     );

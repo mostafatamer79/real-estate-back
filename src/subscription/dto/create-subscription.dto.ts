@@ -6,6 +6,7 @@ import {
   IsUUID,
   IsDate,
   Min,
+  Max,
   IsBoolean,
   IsArray,
   IsInt,
@@ -58,8 +59,15 @@ export class CreateSubscriptionDto {
   @IsDate()
   startDate: Date;
 
+  @IsOptional()
   @IsEnum(PaymentMethod)
-  paymentMethod: PaymentMethod;
+  paymentMethod?: PaymentMethod;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(36500)
+  freePeriodDays?: number;
 
   @IsOptional()
   @IsString()
@@ -88,6 +96,11 @@ export class CreateSubscriptionDto {
 }
 
 export class UpdateSubscriptionDto {
+  @IsOptional()
+  @Type(() => Date)
+  @IsDate()
+  startDate?: Date;
+
   @IsOptional()
   @IsEnum(SubscriptionType)
   subscriptionType?: SubscriptionType;

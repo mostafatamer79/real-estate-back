@@ -1,0 +1,81 @@
+name: Source integrity
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Check startup files
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      # Read raw Git blobs only. No checkout, package install, project hooks or builds.
+      - name: Inspect source without executing it
+        shell: bash
+        env:
+          GH_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          git init -q --bare
+          header=$(printf 'x-access-token:%s' "$GH_READ_TOKEN" | base64 -w0)
+          unset GH_READ_TOKEN
+          git -c "http.extraHeader=Authorization: Basic $header" fetch --no-tags --depth=1 --quiet "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          unset header
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess, sys
+
+          revision = os.environ["GITHUB_SHA"]
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          # Only the audited, inert bootstrap is expected at this path.
+          approved_init = "eff9500dd905ff5b35f44e786471a770d649947eea12a3ddc671eb3d34dab977"
+          errors = []
+          checked = 0
+          for row in git("ls-tree", "-rz", revision).split(b"\0"):
+              if not row:
+                  continue
+              meta, raw = row.split(b"\t", 1)
+              mode, kind, oid = meta.split()
+              path = pathlib.PurePosixPath(os.fsdecode(raw).lower())
+              name = path.name
+              config = re.search(r"(?:^|\.)(?:eslint|postcss|next|vite|tailwind|webpack|babel)\.config\.[cm]?[jt]s$", name)
+              if name.endswith(".orc"):
+                  errors.append((str(path), "unexpected executable disguised as a font"))
+                  continue
+              if not (config or name in {"init", "package.json", "tasks.json"} or ".husky" in path.parts):
+                  continue
+              checked += 1
+              if mode not in (b"100644", b"100755") or int(git("cat-file", "-s", oid)) > 1000000:
+                  errors.append((str(path), "unexpected file type or size"))
+                  continue
+              data = git("cat-file", "blob", oid)
+              text = data.decode("utf-8-sig")
+              def reject(reason):
+                  errors.append((str(path), reason))
+
+              if path == pathlib.PurePosixPath("init") and hashlib.sha256(data.replace(b"\r\n", b"\n").strip()).hexdigest() != approved_init:
+                  reject("unreviewed change to bootstrap")
+              if name == "package.json":
+                  for script in json.loads(text).get("scripts", {}).values():
+                      if re.search(r"\bnode(?:\.exe)?\s+[^;&|]*?\binit\b", script, re.I):
+                          reject("automatic bootstrap in npm script")
+              if name == "tasks.json" and re.search(r"folderOpen", text, re.I):
+                  reject("editor task on folder open")
+              if re.search(r"[ \t]{100,}\S|fa-brand-400\.orc|EqF_geCQEeoy|ehtNw_\$CaWZIPh", text) or text.count("parseInt(0x") > 8:
+                  reject("concealed or known injected code")
+              if config and re.search(r"\b(?:eval|Function)\s*\(|\bvar\s+module\s*=\s*\{\s*exports", text):
+                  reject("unexpected dynamic execution or module shim")
+
+          print(f"Checked {checked} startup and configuration files")
+          for path, reason in errors:
+              print("Rejected", ascii(path), reason)
+          sys.exit(1 if errors or not checked else 0)
+          PY
